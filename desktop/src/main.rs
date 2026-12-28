@@ -2,8 +2,8 @@
 
 use autoresume::cron_expr;
 use autoresume::model::{
-    AgyQuotaSnapshot, CalibratedPoint, CreateScheduleRequest, RunLog, Schedule, TargetApp,
-    WindowInfo,
+    AgyQuotaSnapshot, CalibratedPoint, CodexQuotaSnapshot, CreateScheduleRequest, RunLog, Schedule,
+    TargetApp, WindowInfo,
 };
 use autoresume::platform::{self, UiInspectReport};
 use autoresume::quota;
@@ -528,6 +528,14 @@ async fn get_agy_quota() -> Result<AgyQuotaSnapshot, String> {
     tauri::async_runtime::spawn_blocking(quota::read_agy_quota)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_codex_quota() -> Result<CodexQuotaSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(quota::read_codex_quota)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1248,6 +1256,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
             get_agy_quota,
+            get_codex_quota,
             preview_cron,
             create_schedule,
             cancel_schedule,

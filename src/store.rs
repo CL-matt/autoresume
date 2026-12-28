@@ -55,6 +55,8 @@ impl Store {
                 trigger_kind       TEXT NOT NULL,
                 cron_expr          TEXT,
                 agy_quota_group    TEXT NOT NULL DEFAULT 'gemini',
+                codex_limit_id     TEXT NOT NULL DEFAULT 'codex',
+                reset_margin_min   INTEGER NOT NULL DEFAULT 2,
                 next_fire_at       INTEGER,
                 prompt             TEXT NOT NULL DEFAULT '',
                 button_keywords    TEXT NOT NULL DEFAULT '[]',
@@ -100,18 +102,26 @@ impl Store {
             "#,
         )?;
         // Forward-compatible column migrations for existing local SQLite databases.
-        let _ = self.conn.execute(
-            "ALTER TABLE schedules ADD COLUMN watch_interval_secs INTEGER NOT NULL DEFAULT 15",
-            [],
-        );
-        let _ = self.conn.execute(
-            "ALTER TABLE schedules ADD COLUMN watch_continuous INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = self.conn.execute(
-            "ALTER TABLE schedules ADD COLUMN watch_idle_guard INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
+        for (name, definition) in [
+            ("watch_interval_secs", "INTEGER NOT NULL DEFAULT 15"),
+            ("watch_continuous", "INTEGER NOT NULL DEFAULT 0"),
+            ("watch_idle_guard", "INTEGER NOT NULL DEFAULT 1"),
+            ("codex_limit_id", "TEXT NOT NULL DEFAULT 'codex'"),
+            ("reset_margin_min", "INTEGER NOT NULL DEFAULT 2"),
+        ] {
+            let exists = || -> Result<bool> {
+                Ok(self.conn.prepare("SELECT * FROM schedules")?.column_index(name).is_ok())
+            };
+            if !exists()? {
+                let sql = format!("ALTER TABLE schedules ADD COLUMN {name} {definition}");
+                if let Err(err) = self.conn.execute(&sql, []) {
+                    // A second process may have just migrated the same database.
+                    if !exists()? {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -130,14 +140,15 @@ impl Store {
                 prompt, button_keywords, button_wait_secs, sidebar_side,
                 calibrated_point, prefer_calibrated, keep_awake, fallback_to_prompt,
                 watch_interval_secs, watch_continuous, watch_idle_guard,
-                state, run_count, last_run_at, last_message, created_at, updated_at
+                state, run_count, last_run_at, last_message, created_at, updated_at,
+                codex_limit_id, reset_margin_min
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26, ?27
+                ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29
             )
             "#,
             params![
@@ -168,6 +179,8 @@ impl Store {
                 s.last_message,
                 s.created_at.timestamp(),
                 s.updated_at.timestamp(),
+                s.codex_limit_id,
+                s.reset_margin_min,
             ],
         )?;
         Ok(())
@@ -207,7 +220,7 @@ impl Store {
     ) -> Result<()> {
         let now = Utc::now().timestamp();
         self.conn.execute(
-            "UPDATE schedules SET next_fire_at = ?1, state = ?2, last_message = COALESCE(?3, last_message), updated_at = ?4 WHERE id = ?5",
+            "UPDATE schedules SET next_fire_at = ?1, state = ?2, last_message = COALESCE(?3, last_message), updated_at = ?4 WHERE id = ?5 AND state IN ('pending', 'waiting_reset')",
             params![next_fire_at.map(|t| t.timestamp()), state.as_str(), note, now, id],
         )?;
         Ok(())
@@ -437,6 +450,8 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         trigger_kind,
         cron_expr: row.get("cron_expr")?,
         agy_quota_group: AgyQuotaGroup::parse(&quota_str),
+        codex_limit_id: row.get("codex_limit_id")?,
+        reset_margin_min: row.get::<_, i64>("reset_margin_min")?.clamp(0, 30),
         next_fire_at: next_fire_ts.and_then(|ts| DateTime::from_timestamp(ts, 0)),
         prompt: row.get("prompt")?,
         button_keywords: serde_json::from_str(&keywords_raw).unwrap_or_default(),
@@ -467,6 +482,26 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn old_databases_gain_quota_defaults_without_changing_existing_plans() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("old.db")).unwrap();
+        store.conn.execute_batch(
+            "ALTER TABLE schedules DROP COLUMN codex_limit_id;
+             ALTER TABLE schedules DROP COLUMN reset_margin_min;
+             INSERT INTO schedules (id, target_app, action, trigger_kind, state, created_at, updated_at)
+             VALUES ('old', 'antigravity', 'send_prompt', 'agy_quota_reset', 'waiting_reset', 1, 1);"
+        ).unwrap();
+        let reopened = store.reopen().unwrap();
+        let old = reopened.get_schedule("old").unwrap().unwrap();
+        assert_eq!(old.trigger_kind, TriggerKind::AgyQuotaReset);
+        assert_eq!(old.reset_margin_min, 2);
+        assert_eq!(old.codex_limit_id, "codex");
+        assert!(store.cancel_schedule("old").unwrap());
+        reopened.update_next_fire_at("old", Some(Utc::now()), ScheduleState::WaitingReset, None).unwrap();
+        assert_eq!(store.get_schedule("old").unwrap().unwrap().state, ScheduleState::Canceled);
+    }
+
+    #[test]
     fn crud_and_atomic_claim() {
         let dir = tempdir().unwrap();
         let store = Store::open_at(&dir.path().join("test.db")).unwrap();
@@ -481,6 +516,8 @@ mod tests {
             trigger_kind: TriggerKind::Countdown,
             cron_expr: None,
             agy_quota_group: AgyQuotaGroup::Gemini,
+            codex_limit_id: "codex".into(),
+            reset_margin_min: 2,
             next_fire_at: Some(now),
             prompt: "继续".into(),
             button_keywords: vec!["Resume task".into()],

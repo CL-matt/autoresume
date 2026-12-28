@@ -6,7 +6,7 @@
 
 面向 **Google Antigravity**、**OpenAI Codex 桌面端** 与 **VS Code 侧边栏插件（Antigravity / Codex）** 的 Rust 自动恢复定时工具。
 
-参考 [Rigel-Prometheus/auto-resume-for-codex](https://github.com/Rigel-Prometheus/auto-resume-for-codex) 的悬浮胶囊交互设计，使用 **Rust + Tauri v2 + Windows UI Automation (COM)** 实现：当长任务触发额度上限暂停后，你可以在对应窗口上点一下悬浮胶囊，设置**后台静默监听按钮**、**倒计时**、**定时闹钟**、**Cron 表达式**或 **AGY 额度重置自动触发**，到点后自动模拟人类点击 `Resume task` 按钮或向聊天框发送 `"继续"`。
+参考 [Rigel-Prometheus/auto-resume-for-codex](https://github.com/Rigel-Prometheus/auto-resume-for-codex) 的悬浮胶囊交互设计，使用 **Rust + Tauri v2 + Windows UI Automation (COM)** 实现：当长任务触发额度上限暂停后，你可以在对应窗口上点一下悬浮胶囊，设置**后台静默监听按钮**、**倒计时**、**定时闹钟**、**Cron 表达式**或 **Codex / AGY 额度重置自动触发**，到点后自动模拟人类点击 `Resume task` 按钮或向聊天框发送 `"继续"`。
 
 ---
 
@@ -14,9 +14,9 @@
 
 | 目标应用 | 限额后行为 | 默认恢复策略 | 推荐触发模式 |
 | :--- | :--- | :--- | :--- |
-| **Codex 桌面端**<br>(`ChatGPT.exe` / `Codex.exe`) | 新版额度恢复后，对话底部会出现 `You can now resume the task` 与黑色 **`▶ Resume task`** 按钮 | **模拟人类点击按钮**：通过 UIA 匹配 `Resume task` 按钮，贝塞尔曲线平滑移动鼠标并模拟真实按压释放点击（支持标定坐标与提示词兜底） | **静默监听**（按钮一出现即自动点击）或 倒计时 / 闹钟 / Cron |
+| **Codex 桌面端**<br>(`ChatGPT.exe` / `Codex.exe`) | 新版额度恢复后，对话底部会出现 `You can now resume the task` 与黑色 **`▶ Resume task`** 按钮 | **模拟人类点击按钮**：通过 UIA 匹配 `Resume task` 按钮，贝塞尔曲线平滑移动鼠标并模拟真实按压释放点击（支持标定坐标与提示词兜底） | **Codex 额度重置** / 静默监听 / 倒计时 / 闹钟 / Cron |
 | **Antigravity 桌面端**<br>(`Antigravity.exe`) | 基础额度耗尽（且未开 AI Credits 超额）后任务暂停，额度重置后**不会自动继续** | **按钮优先 / 否则发消息**：先探测 `Retry / Continue / 重试` 按钮；若无按钮则自动定位 `'消息输入框'` 并粘贴发送 `"继续"` | **AGY 额度重置**（直连 `agy usage --json` 自动读取 5h/周精确重置时间）或 倒计时 / 闹钟 / Cron |
-| **VS Code 侧边栏**<br>(`Code.exe` · `Antigravity` / `Codex` 插件) | 侧边栏插件到达限额后停止，需在重置后重新输入一次 `"继续"` | **侧边栏安全输入并发送**：UIA 严格过滤 Monaco 代码编辑器、终端与搜索框，优先定位侧边栏聊天框；也可一键「拾取坐标」锁定相对位置 | 倒计时 / 闹钟 / Cron（选择 `VS Code · Antigravity` 时同样支持 **AGY 额度重置**） |
+| **VS Code 侧边栏**<br>(`Code.exe` · `Antigravity` / `Codex` 插件) | 侧边栏插件到达限额后停止，需在重置后重新输入一次 `"继续"` | **侧边栏安全输入并发送**：UIA 严格过滤 Monaco 代码编辑器、终端与搜索框，优先定位侧边栏聊天框；也可一键「拾取坐标」锁定相对位置 | **额度重置**（随插件切换 Codex 或 AGY）/ 倒计时 / 闹钟 / Cron |
 
 ---
 
@@ -27,7 +27,9 @@
 - **倒计时（Countdown）**：快捷选择 `+5m / +15m / +30m / +1h / +3h / +5h` 或自定义分钟数。
 - **定时闹钟（At）**：指定精确的本地日期时间触发。
 - **Cron 表达式（Cron）**：支持标准 5 段（`分 时 日 月 周`）与 6 段秒级 Cron，面板实时预览未来 3 次本地触发时间，每次触发后自动续期下一次。
-- **AGY 额度重置（After Reset）**：调用本机官方 `agy usage --json`，在面板实时展示 Gemini 模型组与 Claude/GPT 模型组的 5h/周剩余比例及重置倒计时，重置后加缓冲分钟自动触发，并在触发前二次校验余量。
+- **额度重置（After Reset）**。在 Codex 或 Antigravity 重置后等待设定的缓冲时间（默认 2 分钟，可设 0–30 分钟），再复查额度并尝试恢复任务。
+  - **Codex** 通过本机 `codex app-server --listen stdio://` 调用 [`account/rateLimits/read`](https://developers.openai.com/codex/app-server/)。面板按实际窗口显示剩余比例、本地重置时间和可用重置卡数量。未提供卡数时显示「未知」。只查询，不消耗重置卡。
+  - **Antigravity** 使用 `agy usage --json`，支持 Gemini 和 Claude/GPT 模型组。
 
 ### 2. 双模式悬浮胶囊与系统托盘
 - **依附窗口模式（默认，🧲）**：切换至 Antigravity、Codex 或 VS Code 窗口时，悬浮胶囊自动吸附在目标窗口边缘并实时显示倒计时 / 监听状态，切到其他软件自动隐藏；拖动可吸附停靠到目标窗口 8 个边缘锚点并按应用分别记忆。
@@ -39,7 +41,7 @@
 - **缩放无关的「拾取坐标」**：点击面板中的「🎯 拾取坐标」后直接点一下目标按钮或侧边栏输入框，程序记录**最近窗口角锚定 + DPI 归一化偏移**，移动或缩放窗口后依然准确命中。
 - **剪贴板无损恢复**：发送中文/多行提示词采用 `CF_UNICODETEXT` 剪贴板粘贴 + `Enter`（避免输入法中英文状态异常），发送后自动还原原有剪贴板文本。
 - **防空闲休眠**：存在活跃计划或静默监听任务时，自动通过 Win32 `PowerCreateRequest(PowerRequestSystemRequired)` 保持系统唤醒（无需管理员权限）。
-- **纯本地运行**：所有计划、坐标与执行日志存储在本地 SQLite（`%LOCALAPPDATA%\autoresume\state.db`），无服务器、无账号、无遥测。
+- **本地存储**。计划、坐标与执行日志保存在 SQLite（`%LOCALAPPDATA%\autoresume\state.db`）。额度查询由本机对应的 CLI 联网完成，AutoResume 不读取或保存登录令牌。
 
 ---
 
@@ -47,7 +49,7 @@
 
 - **操作系统**：Windows 10 / 11（需已安装系统内置 Microsoft Edge WebView2 运行时）
 - **工具链**：Rust（`cargo`，支持 `x86_64-pc-windows-msvc` 与 `x86_64-pc-windows-gnu`）
-- **可选**：若需使用 Antigravity 自动额度重置检测，需已安装并登录官方 `agy` CLI
+- **额度查询（可选）**。Codex 需通过 ChatGPT 登录本机 Codex CLI 或桌面端配套 CLI。Antigravity 需安装并登录官方 `agy` CLI。其余触发方式不依赖额度接口。
 
 ```powershell
 # 运行单元测试
@@ -70,9 +72,25 @@ cargo build --release --workspace
 1. 双击运行 `target\release\autoresume-desktop.exe`（程序将常驻系统托盘）。
 2. 切到 **Codex (`ChatGPT`)**、**Antigravity** 或 **VS Code** 窗口，窗口右上角会自动出现悬浮胶囊。
 3. 点击悬浮胶囊打开预约卡片：
-   - **Codex**：推荐切到 **`静默监听`** 标签（保持默认 `Resume task` 关键词与键鼠空闲保护），点击「开始后台静默监听」即可；也可使用倒计时/定时/Cron。注意**不要最小化 Codex 窗口**（放到后台被其他窗口遮挡没关系）。
-   - **Antigravity**：选择 **`额度重置`**（自动读取 Gemini 或 Claude/GPT 重置时间）或倒计时，点击「开始计时 · 预约」。
+   - **Codex**。点击「额度重置」，选择额度组（仅多个组时显示），设置缓冲分钟数并预约。默认点击 `Resume task`。如果没有有效的重置时间，可以改用「静默监听」，并保持目标窗口未最小化。
+   - 在 **Antigravity** 中选择「额度重置」，选择 Gemini 或 Claude/GPT 模型组并点击「预约重置后恢复」。
    - **VS Code**：顶部切换 `Antigravity 侧边栏` 或 `Codex 侧边栏`，建议首次点一下 **「🔍 探测 UIA」** 或 **「🎯 拾取坐标」** 点选一次侧边栏输入框，再用列表中的 **「演练」** 验证命中效果。
+
+### 同时预约 Codex 和 Antigravity
+
+1. 在窗口列表中选择 Codex，设置触发方式和动作，创建第一条计划。
+2. 在同一个面板选择 Antigravity，再创建第二条计划。两个窗口可以使用不同的时间、模型组和恢复动作。
+3. 在计划列表中分别暂停、恢复或取消。托盘的全局暂停对全部计划生效。
+
+只需运行一个 AutoResume 桌面端。两个计划独立计时。同一轮调度中有多条计划到期时，程序按顺序操作窗口，前一个任务等待按钮的时间可能推迟下一个任务。请将两个窗口分别停留在要恢复的对话上。
+
+### Codex 额度和自动恢复
+
+桌面端与 VS Code 侧边栏都查询本机 CLI 当前登录的账号。若多个客户端使用不同账号，预约前请核对登录状态。展开面板时查询并缓存约 1 分钟，支持手动刷新。收起面板后停止界面轮询，已预约任务仍会到点复查。
+
+- 窗口通常为 5 小时和 7 天，实际时长以接口为准。有窗口耗尽时等待已耗尽窗口中最晚的重置时间。均有余量时预约最近一次重置。
+- 预约时会重新查询，缺少有效重置时间时不创建计划。到点后，只有指定额度组确认可用才执行。仍受限时等待新的重置时间。查询失败、额度组丢失或缺少新时间时，90 秒后复查。手动「立即执行」仍会跳过等待。
+- 查询程序依次查找 `AUTORESUME_CODEX_CLI` 指定的可执行文件、`PATH` 中的 `codex.exe`、`%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`（按修改时间取最新）。手动指定的路径无效时会报错。单次查询超时为 15 秒。
 
 ### CLI 命令行参考
 
@@ -83,6 +101,17 @@ autoresume detect --inspect
 
 # 查看 Antigravity 实时额度与精确重置时间
 autoresume quota
+
+# 查看 Codex 额度，或输出 JSON 供脚本使用
+autoresume quota --app codex
+autoresume quota --app vscode-codex --json
+
+# 按额度重置预约，默认额度组为 codex，其他组使用查询结果中的组 ID
+autoresume schedule --app codex --after-reset --reset-margin-min 2
+autoresume schedule --app vscode-codex --after-reset --quota-group codex
+
+# 若桌面端未运行，保持 CLI 调度器运行以执行已预约的任务
+autoresume run
 
 # Codex：开启后台静默监听 Resume task 按钮（每 15 秒检测一次，单次命中即完成）
 autoresume schedule --app codex --watch-button --watch-interval 15
@@ -108,7 +137,14 @@ autoresume cron-check "0 */5 * * *"
 autoresume doctor
 ```
 
-可通过环境变量 `AUTORESUME_HOME` 自定义数据目录（默认 `%LOCALAPPDATA%\autoresume`），通过 `AUTORESUME_CODEX_PROCESS` 自定义 Codex 进程名，通过 `AUTORESUME_AGY_CLI` 指定 `agy.exe` 路径。
+### 环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `AUTORESUME_HOME` | 数据目录，默认位于 `%LOCALAPPDATA%\autoresume` |
+| `AUTORESUME_CODEX_PROCESS` | 识别 Codex 桌面窗口的进程名，多个名称用逗号分隔 |
+| `AUTORESUME_CODEX_CLI` | 查询 Codex 额度的 `codex.exe` 路径 |
+| `AUTORESUME_AGY_CLI` | 查询 Antigravity 额度的 `agy.exe` 路径 |
 
 ---
 
@@ -120,6 +156,7 @@ autoresume doctor
 │   ├── store.rs         # SQLite 持久化与原子认领
 │   ├── cron_expr.rs     # 5/6 段 Cron 解析与本地时区推算
 │   ├── quota.rs         # Antigravity `agy usage --json` 额度解析
+│   ├── quota/codex.rs   # Codex app-server 查询、额度窗口与重置卡解析
 │   ├── executor.rs      # 三端恢复执行器（按钮点击 / 提示词发送 / 演练）
 │   ├── scheduler.rs     # 后台调度器、静默监听轮询与防休眠控制
 │   ├── main.rs          # CLI 入口

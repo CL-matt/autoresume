@@ -1,7 +1,8 @@
 use anyhow::{anyhow, bail, Result};
 use autoresume::cron_expr;
 use autoresume::model::{
-    AgyQuotaGroup, CreateScheduleRequest, ResumeAction, SidebarSide, TargetApp, TriggerKind,
+    AgyQuotaGroup, CreateScheduleRequest, QuotaGroupStatus, ResumeAction, SidebarSide, TargetApp,
+    TriggerKind,
 };
 use autoresume::paths;
 use autoresume::platform;
@@ -34,8 +35,15 @@ enum Command {
         #[arg(long)]
         hwnd: Option<i64>,
     },
-    /// Show live Antigravity quota buckets & reset times via `agy usage --json`.
-    Quota,
+    /// Show remaining quota and reset times for the local CLI account.
+    Quota {
+        /// Target app: antigravity | codex | vscode-agy | vscode-codex
+        #[arg(long, default_value = "antigravity")]
+        app: String,
+        /// Print a machine-readable quota snapshot.
+        #[arg(long)]
+        json: bool,
+    },
     /// Schedule a resume task for Antigravity, Codex, or a VS Code sidebar.
     Schedule {
         /// Target app: antigravity | codex | vscode-agy | vscode-codex
@@ -59,7 +67,7 @@ enum Command {
         /// Recurring cron expression (5-field or 6-field, evaluated in local time).
         #[arg(long)]
         cron: Option<String>,
-        /// Trigger automatically after Antigravity quota reset (`agy usage --json`).
+        /// Trigger automatically after the selected app's quota reset.
         #[arg(long)]
         after_reset: bool,
         /// Silently watch the target window in the background via UIA and click once the button appears.
@@ -74,9 +82,12 @@ enum Command {
         /// Do not wait for 3s keyboard/mouse idle before clicking in --watch-button mode.
         #[arg(long)]
         no_idle_guard: bool,
-        /// AGY quota group for --after-reset: gemini | third_party
-        #[arg(long, default_value = "gemini")]
-        quota_group: String,
+        /// Quota group for --after-reset: gemini (AGY default) | third_party | codex (Codex default) | limit ID
+        #[arg(long, requires = "after_reset")]
+        quota_group: Option<String>,
+        /// Minutes to wait after reset (0-30, default 2).
+        #[arg(long, requires = "after_reset", value_parser = clap::value_parser!(i64).range(0..=30))]
+        reset_margin_min: Option<i64>,
         /// Prompt to send when action uses prompt mode (default: "继续").
         #[arg(long)]
         prompt: Option<String>,
@@ -162,6 +173,19 @@ fn parse_local_time(raw: &str) -> Result<DateTime<Utc>> {
     bail!("无法解析时间 '{s}'，请使用 'YYYY-MM-DD HH:MM'、'HH:MM' 或 RFC3339 格式")
 }
 
+fn print_groups<G: std::fmt::Display>(groups: &[QuotaGroupStatus<G>]) {
+    for g in groups {
+        let state = if g.exhausted { "已达限额" } else { "有余量" };
+        println!("\n[{}] {} ({state})", g.group, g.name);
+        for b in &g.buckets {
+            let reset = b.reset_time
+                .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "-".into());
+            println!("  {:8} 剩余 {:>5.1}%  重置: {}", b.window, b.remaining_fraction * 100.0, reset);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -227,8 +251,24 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Quota => {
+        Command::Quota { app, json } => {
+            let target = TargetApp::parse(&app).ok_or_else(|| anyhow!("不支持的 --app '{app}'"))?;
+            if target.supports_codex_quota() {
+                let snap = quota::read_codex_quota()?;
+                if json {
+                    println!("{}", serde_json::to_string(&snap)?);
+                } else {
+                    let cards = snap.reset_cards.map(|n| format!("{n} 张")).unwrap_or_else(|| "未知".into());
+                    println!("Codex · 可用重置卡 {cards}");
+                    print_groups(&snap.groups);
+                }
+                return Ok(());
+            }
             let snap = quota::read_agy_quota();
+            if json {
+                println!("{}", serde_json::to_string(&snap)?);
+                return Ok(());
+            }
             if !snap.available {
                 println!(
                     "Antigravity 额度查询不可用: {}",
@@ -240,21 +280,7 @@ fn main() -> Result<()> {
                 "Antigravity CLI: {}",
                 snap.cli_path.as_deref().unwrap_or("agy")
             );
-            for g in &snap.groups {
-                println!("\n[{}] ({})", g.name, if g.exhausted { "已达限额" } else { "有余量" });
-                for b in &g.buckets {
-                    let reset = b
-                        .reset_time
-                        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_else(|| "-".into());
-                    println!(
-                        "  {:8} {:>5.1}%  重置: {}",
-                        b.window,
-                        b.remaining_fraction * 100.0,
-                        reset
-                    );
-                }
-            }
+            print_groups(&snap.groups);
         }
         Command::Schedule {
             app,
@@ -270,6 +296,7 @@ fn main() -> Result<()> {
             watch_continuous,
             no_idle_guard,
             quota_group,
+            reset_margin_min,
             prompt,
             buttons,
             wait_secs,
@@ -303,6 +330,8 @@ fn main() -> Result<()> {
                 (TriggerKind::Cron, None)
             } else if watch_button {
                 (TriggerKind::WatchButton, None)
+            } else if target_app.supports_codex_quota() {
+                (TriggerKind::CodexQuotaReset, None)
             } else {
                 (TriggerKind::AgyQuotaReset, None)
             };
@@ -330,8 +359,10 @@ fn main() -> Result<()> {
                     in_minutes: in_min,
                     fire_at,
                     cron_expr: cron,
-                    agy_quota_group: Some(AgyQuotaGroup::parse(&quota_group)),
-                    reset_margin_min: None,
+                    agy_quota_group: quota_group.as_deref().filter(|_| target_app.supports_agy_quota())
+                        .map(AgyQuotaGroup::parse),
+                    codex_limit_id: quota_group.filter(|_| target_app.supports_codex_quota()),
+                    reset_margin_min,
                     prompt,
                     button_keywords,
                     button_wait_secs: wait_secs,
@@ -374,6 +405,8 @@ fn main() -> Result<()> {
                             s.watch_interval_secs,
                             if s.watch_continuous { "(持续)" } else { "" }
                         )
+                    } else if s.trigger_kind == TriggerKind::CodexQuotaReset {
+                        format!(" 额度组={} 缓冲={}min", s.codex_limit_id, s.reset_margin_min)
                     } else if let Some(c) = s.cron_expr.as_deref() {
                         format!(" cron=\"{c}\"")
                     } else {
@@ -471,6 +504,10 @@ fn main() -> Result<()> {
                     "未开启"
                 }
             );
+            match quota::resolve_codex_cli() {
+                Some(cli) => println!("Codex CLI: {}", cli.display()),
+                None => println!("Codex CLI: 未找到（可设置 AUTORESUME_CODEX_CLI）"),
+            }
             let snap = quota::read_agy_quota();
             println!(
                 "AGY CLI:  {}",

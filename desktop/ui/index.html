@@ -42,13 +42,14 @@
           </div>
         </div>
 
-        <!-- Antigravity Live Quota Banner (shown for AGY Desktop & VS Code AGY) -->
-        <div id="quota-strip" class="quota-strip" hidden>
+        <!-- Live quota for the selected desktop app or VS Code extension -->
+        <div id="quota-strip" class="quota-strip">
           <div class="quota-top">
-            <span class="quota-title">AGY 实时额度</span>
+            <span id="quota-title" class="quota-title">剩余额度</span>
+            <span id="quota-updated" class="mini-label"></span>
             <button id="btn-refresh-quota" class="link-btn" type="button">↻ 刷新</button>
           </div>
-          <div id="quota-rows" class="quota-rows">正在读取 agy usage…</div>
+          <div id="quota-rows" class="quota-rows" aria-live="polite"></div>
         </div>
 
         <!-- Trigger Mode Tabs -->
@@ -57,7 +58,7 @@
             <button type="button" class="tab active" data-trigger="countdown">倒计时</button>
             <button type="button" class="tab" data-trigger="at">定时闹钟</button>
             <button type="button" class="tab" data-trigger="cron">Cron</button>
-            <button type="button" class="tab" data-trigger="agy_quota_reset" id="tab-quota">额度重置</button>
+            <button type="button" class="tab" data-trigger="quota_reset" id="tab-quota">额度重置</button>
             <button type="button" class="tab" data-trigger="watch_button" id="tab-watch">静默监听</button>
           </div>
 
@@ -100,14 +101,18 @@
             <div id="cron-preview" class="hint-line"></div>
           </div>
 
-          <!-- AGY Quota Reset Pane -->
-          <div id="pane-agy_quota_reset" class="trigger-pane" hidden>
-            <div class="inline-row">
+          <!-- Quota Reset Pane -->
+          <div id="pane-quota_reset" class="trigger-pane" hidden>
+            <div class="inline-row" id="agy-group-row">
               <label class="field-lbl" for="quota-group">监听模型组</label>
               <select id="quota-group" class="input grow">
                 <option value="gemini">Gemini Models (Neon / Carbon / Hydrogen)</option>
                 <option value="third_party">Claude &amp; GPT Models</option>
               </select>
+            </div>
+            <div class="inline-row" id="codex-group-row" hidden>
+              <label class="field-lbl" for="codex-group">监听额度组</label>
+              <select id="codex-group" class="input grow"></select>
             </div>
             <div class="inline-row">
               <label class="field-lbl" for="reset-margin">重置后缓冲(分)</label>

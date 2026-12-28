@@ -7,7 +7,8 @@
   let state = {
     open: false,
     dashboard: null,
-    quota: null,
+    quotas: { agy: {}, codex: {} },
+    submitting: false,
     selectedHwnd: 0,
     selectedTargetApp: "codex",
     vscodeExt: "vscode_antigravity",
@@ -54,8 +55,9 @@
     return app === "vscode_antigravity" || app === "vscode_codex";
   }
 
-  function supportsAgyQuota(app) {
-    return app === "antigravity" || app === "vscode_antigravity";
+  function quotaSource() {
+    const app = state.selectedTargetApp;
+    return app === "codex" || app === "vscode_codex" ? "codex" : "agy";
   }
 
   function formatCountdown(iso) {
@@ -154,13 +156,6 @@
     $("vs-codex").classList.toggle("active", app === "vscode_codex");
     $("sidebar-row").hidden = !isVscode(app);
 
-    const agyOk = supportsAgyQuota(app);
-    $("quota-strip").hidden = !agyOk;
-    $("tab-quota").disabled = !agyOk;
-    if (!agyOk && state.triggerKind === "agy_quota_reset") {
-      selectTriggerTab("countdown");
-    }
-
     if (resetActionDefaults) {
       const defAction = defaultActionFor(app);
       $("action-select").value = defAction;
@@ -170,10 +165,13 @@
 
     updateActionFields();
     updateCalibrationStatus();
-    if (agyOk && !state.quota) {
-      refreshQuota();
-    } else if (agyOk) {
-      renderQuota();
+    if (state.open) {
+      const cache = state.quotas[quotaSource()];
+      if (!cache.loading && (!cache.updated || Date.now() - cache.updated >= 60000)) {
+        refreshQuota();
+      } else if (resetActionDefaults) {
+        renderQuota();
+      }
     }
     syncPanelHeight();
   }
@@ -198,11 +196,12 @@
   }
 
   function selectTriggerTab(kind) {
+    const leavingWatch = state.triggerKind === "watch_button" && kind !== "watch_button";
     state.triggerKind = kind;
     document.querySelectorAll("#trigger-tabs .tab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.trigger === kind);
     });
-    ["countdown", "at", "cron", "agy_quota_reset", "watch_button"].forEach((k) => {
+    ["countdown", "at", "cron", "quota_reset", "watch_button"].forEach((k) => {
       $(`pane-${k}`).hidden = k !== kind;
     });
     if (kind === "watch_button") {
@@ -210,11 +209,15 @@
       updateActionFields();
       $("btn-schedule").textContent = "开始后台静默监听";
     } else {
-      $("btn-schedule").textContent = "开始计时 · 预约";
+      if (leavingWatch) {
+        $("action-select").value = defaultActionFor(state.selectedTargetApp);
+        updateActionFields();
+      }
+      $("btn-schedule").textContent = kind === "quota_reset" ? "预约重置后恢复" : "开始计时 · 预约";
     }
     if (kind === "cron") updateCronPreview();
     if (kind === "countdown") updateCountdownEta();
-    if (kind === "agy_quota_reset") renderQuota();
+    updateQuotaEta();
     syncPanelHeight();
   }
 
@@ -243,47 +246,105 @@
   }
 
   async function refreshQuota() {
-    $("quota-rows").textContent = "正在查询 agy usage --json …";
+    const source = quotaSource();
+    const cache = state.quotas[source];
+    if (cache.loading) return;
+    cache.loading = true;
+    renderQuota();
     try {
-      state.quota = await invoke("get_agy_quota");
-      renderQuota();
+      cache.data = await invoke(`get_${source}_quota`);
     } catch (err) {
-      $("quota-rows").textContent = `读取失败: ${err}`;
+      cache.data = { error: String(err), available: false };
+    } finally {
+      cache.loading = false;
+      cache.updated = Date.now();
+      if (source === quotaSource()) renderQuota();
     }
-    syncPanelHeight();
   }
 
   function renderQuota() {
-    const q = state.quota;
-    if (!q) return;
-    if (!q.available) {
-      $("quota-rows").textContent = q.error || "agy CLI 不可用（仍可使用倒计时/定时/Cron）";
-      $("quota-gate-eta").textContent = "";
-      return;
-    }
-    const lines = q.groups.map((g) => {
-      const b5 = g.buckets.find((b) => b.window === "5h");
-      const bw = g.buckets.find((b) => b.window === "weekly");
-      const p5 = b5 ? Math.round(b5.remaining_fraction * 100) : 100;
-      const pw = bw ? Math.round(bw.remaining_fraction * 100) : 100;
-      const cls = p5 <= 1 || pw <= 1 ? "quota-zero" : (p5 <= 20 || pw <= 20 ? "quota-low" : "");
-      const resetTxt = g.next_reset_time ? `重置 ${formatLocalShort(g.next_reset_time)}` : "满额";
-      return `<div class="quota-line"><span>${g.group === "gemini" ? "Gemini" : "Claude/GPT"}</span><span class="${cls}">5h ${p5}% · 周 ${pw}% · ${resetTxt}</span></div>`;
-    });
-    $("quota-rows").innerHTML = lines.join("");
-
-    const wantGroup = $("quota-group").value;
-    const found = q.groups.find((g) => g.group === wantGroup);
-    const margin = parseInt($("reset-margin").value || "2", 10);
-    if (found?.next_reset_time) {
-      const fire = new Date(new Date(found.next_reset_time).getTime() + margin * 60000);
-      $("quota-gate-eta").textContent = `预计 ${formatLocalShort(fire.toISOString())}`;
+    const source = quotaSource();
+    const codex = source === "codex";
+    const { data: q, loading } = state.quotas[source];
+    const rows = $("quota-rows");
+    $("quota-title").textContent = codex ? "Codex 剩余额度" : "AGY 剩余额度";
+    $("quota-updated").textContent = q?.checked_at ? formatLocalShort(q.checked_at).slice(-5) + " 更新" : "";
+    $("btn-refresh-quota").disabled = loading;
+    $("btn-refresh-quota").textContent = loading ? "查询中…" : "↻ 刷新";
+    $("agy-group-row").hidden = codex;
+    $("codex-group-row").hidden = !codex || !(q?.groups?.length > 1);
+    if (!q || q.available === false) {
+      rows.textContent = loading ? "正在读取额度…" : (q?.error || "额度暂不可用");
+    } else if (codex) {
+      const cards = q.reset_cards == null ? "未知" : `${q.reset_cards} 张`;
+      $("quota-title").textContent += ` · 重置卡 ${cards}`;
+      const select = $("codex-group");
+      const chosen = select.value || state.quotas.codex.selectedGroup;
+      state.quotas.codex.selectedGroup = chosen;
+      select.replaceChildren(...q.groups.map((g) => new Option(g.name, g.group)));
+      if (chosen && q.groups.length && !q.groups.some((g) => g.group === chosen)) {
+        // Never silently switch the user's intended meter after a refresh.
+        select.add(new Option("原额度组不可用，请重新选择", ""), 0);
+        select.value = "";
+        $("codex-group-row").hidden = false;
+      } else if (chosen) {
+        select.value = chosen;
+      }
+      rows.innerHTML = q.groups.map((g) => {
+        const label = q.groups.length > 1 || g.group !== "codex"
+          ? `<div class="mini-label">${escapeHtml(g.name)}</div>` : "";
+        return label + g.buckets.map((b) => {
+          const pct = Math.round(b.remaining_fraction * 1000) / 10;
+          const cls = pct === 0 ? "quota-zero" : (pct <= 20 ? "quota-low" : "");
+          const windowName = escapeHtml(b.window);
+          const reset = b.reset_time ? `重置 ${formatLocalShort(b.reset_time)}` : "暂无重置时间";
+          return `<div class="quota-window">
+            <span>${windowName}</span>
+            <progress class="${cls}" value="${pct}" max="100" aria-label="${windowName}剩余额度"></progress>
+            <strong class="${cls}">${pct}%</strong>
+            <time>${reset}</time>
+          </div>`;
+        }).join("");
+      }).join("") || "本次仅返回了重置卡信息";
     } else {
-      $("quota-gate-eta").textContent = "当前无重置倒计时";
+      rows.innerHTML = q.groups.map((g) => {
+        const b5 = g.buckets.find((b) => b.window === "5h");
+        const bw = g.buckets.find((b) => b.window === "weekly");
+        const p5 = b5 ? Math.round(b5.remaining_fraction * 100) : 100;
+        const pw = bw ? Math.round(bw.remaining_fraction * 100) : 100;
+        const cls = p5 <= 1 || pw <= 1 ? "quota-zero" : (p5 <= 20 || pw <= 20 ? "quota-low" : "");
+        const resetTxt = g.next_reset_time ? `重置 ${formatLocalShort(g.next_reset_time)}` : "满额";
+        return `<div class="quota-line"><span>${g.group === "gemini" ? "Gemini" : "Claude/GPT"}</span><span class="${cls}">5h ${p5}% · 周 ${pw}% · ${resetTxt}</span></div>`;
+      }).join("");
+    }
+    updateQuotaEta();
+    syncPanelHeight();
+  }
+
+  function updateQuotaEta() {
+    $("btn-schedule").disabled = state.submitting;
+    if (state.triggerKind !== "quota_reset") return;
+    const codex = quotaSource() === "codex";
+    const { data, loading } = state.quotas[quotaSource()];
+    const group = $(codex ? "codex-group" : "quota-group").value;
+    const found = data?.groups?.find((g) => g.group === group);
+    const reset = Date.parse(found?.next_reset_time);
+    const eta = $("quota-gate-eta");
+    if (!$("reset-margin").checkValidity()) {
+      eta.textContent = "请输入 0–30 的整数";
+      $("btn-schedule").disabled = true;
+    } else if (codex && (loading || !(reset > Date.now()))) {
+      eta.textContent = loading ? "正在查询…" : "暂无重置时间";
+      $("btn-schedule").disabled = true;
+    } else if (Number.isFinite(reset)) {
+      const fire = new Date(reset + Number($("reset-margin").value || 2) * 60000);
+      eta.textContent = `预计 ${formatLocalShort(fire.toISOString())}`;
+    } else {
+      eta.textContent = "当前无重置倒计时";
     }
   }
 
-  function renderWindowDropdown() {
+  function renderWindowDropdown(preferActive) {
     const sel = $("window-select");
     const wins = state.dashboard?.windows || [];
     const active = state.dashboard?.active_window;
@@ -294,13 +355,15 @@
       [
         { hwnd: 0, app: "codex", label: "Codex 桌面端（未检测到窗口）" },
         { hwnd: 0, app: "antigravity", label: "Antigravity 桌面端（未检测到窗口）" },
-        { hwnd: 0, app: "vscode_antigravity", label: "VS Code 侧边栏（未检测到窗口）" },
+        { hwnd: 0, app: state.vscodeExt, label: "VS Code 侧边栏（未检测到窗口）" },
       ].forEach((opt) => {
         const el = document.createElement("option");
         el.value = `${opt.hwnd}|${opt.app}`;
         el.textContent = opt.label;
         sel.appendChild(el);
       });
+      state.selectedHwnd = 0;
+      sel.value = `0|${state.selectedTargetApp}`;
       return;
     }
 
@@ -313,7 +376,8 @@
       sel.appendChild(el);
     });
 
-    const preferred = active || wins[0];
+    const selected = !preferActive && wins.find((w) => w.hwnd === state.selectedHwnd);
+    const preferred = selected || wins.find((w) => w.hwnd === active?.hwnd) || wins[0];
     if (preferred) {
       const appVal = isVscode(preferred.target_app) ? state.vscodeExt : preferred.target_app;
       const targetVal = `${preferred.hwnd}|${appVal}`;
@@ -343,6 +407,7 @@
         const isActive = s.state === "pending" || s.state === "waiting_reset";
         const isPaused = s.state === "paused";
         const isWatch = s.trigger_kind === "watch_button";
+        const isCodexReset = s.trigger_kind === "codex_quota_reset";
         const cd = isActive && isWatch
           ? (s.last_message || `每 ${s.watch_interval_secs || 15}s 静默监听`)
           : (isActive && s.next_fire_at
@@ -367,6 +432,7 @@
               <span>${escapeHtml(actionDesc)}${escapeHtml(extraBadge)}</span>
               <span>${escapeHtml(cd)}</span>
             </div>
+            ${isActive && isCodexReset ? `<div class="item-meta">${escapeHtml(s.codex_limit_id)} · ${escapeHtml(s.last_message)}</div>` : ""}
             <div class="item-actions">
               <button class="link-btn" data-act="trigger" data-id="${s.id}">▶ 立即执行</button>
               <button class="link-btn" data-act="dry" data-id="${s.id}">演练</button>
@@ -445,7 +511,7 @@
       state.dashboard = await invoke("get_dashboard_state");
       applyTheme(state.dashboard.theme);
       updateFloatModeButton();
-      renderWindowDropdown();
+      renderWindowDropdown(resetDefaults);
       renderSchedules();
       renderLogs();
       updatePillView();
@@ -540,18 +606,21 @@
   $("vs-agy").addEventListener("click", () => {
     state.vscodeExt = "vscode_antigravity";
     state.selectedTargetApp = "vscode_antigravity";
+    renderWindowDropdown(false);
     updateTargetControls(true);
   });
 
   $("vs-codex").addEventListener("click", () => {
     state.vscodeExt = "vscode_codex";
     state.selectedTargetApp = "vscode_codex";
+    renderWindowDropdown(false);
     updateTargetControls(true);
   });
 
   $("btn-refresh-quota").addEventListener("click", refreshQuota);
-  $("quota-group").addEventListener("change", renderQuota);
-  $("reset-margin").addEventListener("input", renderQuota);
+  $("quota-group").addEventListener("change", updateQuotaEta);
+  $("codex-group").addEventListener("change", updateQuotaEta);
+  $("reset-margin").addEventListener("input", updateQuotaEta);
 
   document.querySelectorAll("#trigger-tabs .tab").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -640,6 +709,10 @@
   });
 
   async function submitSchedule() {
+    updateQuotaEta();
+    if ($("btn-schedule").disabled) return;
+    const isReset = state.triggerKind === "quota_reset";
+    const source = quotaSource();
     const wins = state.dashboard?.windows || [];
     const winObj = wins.find((w) => w.hwnd === state.selectedHwnd);
     const req = {
@@ -648,18 +721,16 @@
       window_title: winObj ? winObj.title : "",
       session_label: "",
       action: $("action-select").value,
-      trigger_kind: state.triggerKind,
+      trigger_kind: isReset ? `${source}_quota_reset` : state.triggerKind,
       in_minutes: state.triggerKind === "countdown" ? parseFloat($("in-minutes").value) : null,
       fire_at:
         state.triggerKind === "at" && $("at-datetime").value
           ? new Date($("at-datetime").value).toISOString()
           : null,
       cron_expr: state.triggerKind === "cron" ? $("cron-input").value.trim() : null,
-      agy_quota_group: state.triggerKind === "agy_quota_reset" ? $("quota-group").value : null,
-      reset_margin_min:
-        state.triggerKind === "agy_quota_reset"
-          ? parseInt($("reset-margin").value || "2", 10)
-          : null,
+      agy_quota_group: isReset && source === "agy" ? $("quota-group").value : null,
+      codex_limit_id: isReset && source === "codex" ? $("codex-group").value : null,
+      reset_margin_min: isReset ? Number($("reset-margin").value || 2) : null,
       prompt: $("prompt-text").value.trim() || "继续",
       button_keywords: $("btn-keywords")
         .value.split(",")
@@ -679,6 +750,8 @@
       watch_idle_guard: $("watch-idle-guard").checked,
     };
 
+    state.submitting = true;
+    $("btn-schedule").disabled = true;
     try {
       const created = await invoke("create_schedule", { req });
       await refreshDashboard(false);
@@ -689,6 +762,9 @@
       }
     } catch (err) {
       showToast(`预约失败：${err}`, 4200);
+    } finally {
+      state.submitting = false;
+      updateQuotaEta();
     }
   }
 

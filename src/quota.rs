@@ -5,6 +5,9 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod codex;
+pub use codex::{read_codex_quota, resolve_codex_cli};
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 

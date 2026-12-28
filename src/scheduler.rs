@@ -1,12 +1,13 @@
 use crate::cron_expr;
 use crate::executor::{self, ExecutionOutcome};
 use crate::model::{
-    AgyQuotaGroup, CreateScheduleRequest, ResumeAction, Schedule, ScheduleState, TriggerKind,
+    AgyQuotaGroup, CodexQuotaSnapshot, CreateScheduleRequest, ResumeAction, Schedule, ScheduleState,
+    TriggerKind,
 };
 use crate::platform::{self, KeepAwake};
 use crate::quota;
 use crate::store::Store;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Local, Utc};
 use uuid::Uuid;
 
@@ -42,7 +43,8 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
         .sidebar_side
         .unwrap_or_else(|| req.target_app.default_sidebar_side());
     let agy_quota_group = req.agy_quota_group.unwrap_or(AgyQuotaGroup::Gemini);
-    let margin = req.reset_margin_min.unwrap_or(DEFAULT_RESET_MARGIN_MIN);
+    let codex_limit_id = req.codex_limit_id.unwrap_or_else(|| "codex".into());
+    let margin = req.reset_margin_min.unwrap_or(DEFAULT_RESET_MARGIN_MIN).clamp(0, 30);
     let watch_interval_secs = req
         .watch_interval_secs
         .unwrap_or(DEFAULT_WATCH_INTERVAL_SECS)
@@ -73,7 +75,7 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
         }
         TriggerKind::AgyQuotaReset => {
             if !req.target_app.supports_agy_quota() {
-                bail!("仅 Antigravity 及 VS Code · Antigravity 支持读取 AGY 额度重置时间；其他目标请使用倒计时 / 定时闹钟 / Cron / 静默监听");
+                bail!("AGY 额度重置仅适用于 Antigravity 及其 VS Code 侧边栏");
             }
             let snap = quota::read_agy_quota();
             if let Some(gate) = quota::compute_reset_gate(&snap, agy_quota_group, margin) {
@@ -88,6 +90,19 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
                     .unwrap_or_else(|| "当前额度未消耗或无重置时间，将持续轮询等待重置点".into());
                 (None, None, ScheduleState::WaitingReset, Some(note))
             }
+        }
+        TriggerKind::CodexQuotaReset => {
+            if !req.target_app.supports_codex_quota() {
+                bail!("Codex 额度重置仅适用于 Codex 及其 VS Code 侧边栏");
+            }
+            let snap = quota::read_codex_quota()?;
+            let group = snap.groups.iter().find(|g| g.group == codex_limit_id)
+                .context("未找到指定的 Codex 额度组，请刷新额度后重试")?;
+            let gate = group.next_reset_time
+                .and_then(|t| t.checked_add_signed(Duration::minutes(margin)))
+                .context("Codex 暂无有效重置时间，可使用静默监听或倒计时")?;
+            let note = format!("已读取 {} 额度重置时间（+{margin} 分钟缓冲）", group.name);
+            (Some(gate), None, ScheduleState::WaitingReset, Some(note))
         }
         TriggerKind::WatchButton => {
             let mode_label = if req.watch_continuous { "持续监听" } else { "单次命中" };
@@ -114,6 +129,8 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
         trigger_kind: req.trigger_kind,
         cron_expr,
         agy_quota_group,
+        codex_limit_id,
+        reset_margin_min: margin,
         next_fire_at,
         prompt,
         button_keywords,
@@ -143,7 +160,7 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
 /// - When `dry_run == true`: read-only probe, never mutates the schedule.
 /// - When `dry_run == false`: atomically claims the schedule so the background loop cannot
 ///   double-fire it, executes once, and then:
-///   * One-shot schedules (`Countdown`, `At`, `AgyQuotaReset`, non-continuous `WatchButton`):
+///   * One-shot schedules (`Countdown`, `At`, quota resets, non-continuous `WatchButton`):
 ///     deleted from `schedules` on success (execution record remains in `run_logs`), or marked
 ///     `Failed` with `next_fire_at = None` on error so it will never re-fire automatically.
 ///   * Recurring schedules (`Cron`, continuous `WatchButton`): advances `next_fire_at` to the
@@ -222,6 +239,30 @@ fn settle_manual_trigger(store: &Store, schedule: &Schedule, res: &ExecutionOutc
     Ok(())
 }
 
+/// At the planned time only a fresh, positive result for the chosen group permits execution.
+fn codex_deferral(
+    snapshot: Option<&CodexQuotaSnapshot>,
+    limit_id: &str,
+    margin: i64,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, &'static str)> {
+    let group = snapshot.and_then(|s| s.groups.iter().find(|g| g.group == limit_id));
+    let retry = now + Duration::seconds(90);
+    let Some(group) = group else {
+        return Some((retry, "无法确认 Codex 额度，90 秒后复查"));
+    };
+    if !group.exhausted {
+        return None;
+    }
+    let gate = group.next_reset_time
+        .and_then(|t| t.checked_add_signed(Duration::minutes(margin)))
+        .filter(|t| *t > now);
+    Some(match gate {
+        Some(at) => (at, "Codex 额度仍受限，已顺延至下次重置"),
+        None => (retry, "Codex 额度仍受限，90 秒后复查"),
+    })
+}
+
 pub struct Scheduler {
     store: Store,
     dry_run: bool,
@@ -288,7 +329,7 @@ impl Scheduler {
                     && s.next_fire_at.is_none()
                 {
                     if let Some(gate) =
-                        quota::compute_reset_gate(&snap, s.agy_quota_group, DEFAULT_RESET_MARGIN_MIN)
+                        quota::compute_reset_gate(&snap, s.agy_quota_group, s.reset_margin_min)
                     {
                         if !self.dry_run {
                             let _ = self.store.update_next_fire_at(
@@ -304,6 +345,7 @@ impl Scheduler {
         }
 
         let mut handled = 0usize;
+        let mut codex_snapshot = None;
         for schedule in active {
             if !schedule.state.is_active() {
                 continue;
@@ -321,6 +363,32 @@ impl Scheduler {
                 continue;
             }
 
+            if schedule.trigger_kind == TriggerKind::CodexQuotaReset {
+                let snap = codex_snapshot.get_or_insert_with(|| quota::read_codex_quota().ok());
+                if let Some((next, note)) = codex_deferral(
+                    snap.as_ref(),
+                    &schedule.codex_limit_id,
+                    schedule.reset_margin_min,
+                    Utc::now(),
+                ) {
+                    if !self.dry_run {
+                        self.store.update_next_fire_at(
+                            &schedule.id,
+                            Some(next),
+                            ScheduleState::WaitingReset,
+                            Some(note),
+                        )?;
+                    }
+                    continue;
+                }
+                if self.store.scheduler_paused() {
+                    break;
+                }
+                // Resuming can consume quota and can take up to the button wait timeout.
+                // Re-read before another execution, even within this tick.
+                codex_snapshot = None;
+            }
+
             // Re-verify AGY quota right before firing an AgyQuotaReset schedule.
             if schedule.trigger_kind == TriggerKind::AgyQuotaReset {
                 let snap = quota::read_agy_quota();
@@ -334,7 +402,7 @@ impl Scheduler {
                             if let Some(next_gate) = quota::compute_reset_gate(
                                 &snap,
                                 schedule.agy_quota_group,
-                                DEFAULT_RESET_MARGIN_MIN,
+                                schedule.reset_margin_min,
                             ) {
                                 if next_gate > now + Duration::seconds(15) {
                                     if !self.dry_run {
@@ -556,6 +624,34 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn codex_rechecks_only_the_selected_group_and_preserves_margin() {
+        let now = Utc::now();
+        let reset = now + Duration::hours(2);
+        let mut snapshot = CodexQuotaSnapshot {
+            checked_at: now,
+            reset_cards: Some(5),
+            groups: vec![crate::model::QuotaGroupStatus {
+                group: "codex".into(),
+                name: "Codex".into(),
+                buckets: Vec::new(),
+                exhausted: true,
+                next_reset_time: Some(reset),
+            }],
+        };
+        let retry = now + Duration::seconds(90);
+        assert_eq!(codex_deferral(None, "codex", 7, now).unwrap().0, retry);
+        assert_eq!(
+            codex_deferral(Some(&snapshot), "codex", 7, now).unwrap().0,
+            reset + Duration::minutes(7)
+        );
+        snapshot.groups[0].next_reset_time = None;
+        assert_eq!(codex_deferral(Some(&snapshot), "codex", 7, now).unwrap().0, retry);
+        snapshot.groups[0].exhausted = false;
+        assert_eq!(codex_deferral(Some(&snapshot), "other", 7, now).unwrap().0, retry);
+        assert!(codex_deferral(Some(&snapshot), "codex", 7, now).is_none());
+    }
+
+    #[test]
     fn creates_countdown_and_cron_schedules() {
         let dir = tempdir().unwrap();
         let store = Store::open_at(&dir.path().join("sched.db")).unwrap();
@@ -573,6 +669,7 @@ mod tests {
                 fire_at: None,
                 cron_expr: None,
                 agy_quota_group: None,
+                codex_limit_id: None,
                 reset_margin_min: None,
                 prompt: None,
                 button_keywords: None,
@@ -604,6 +701,7 @@ mod tests {
                 fire_at: None,
                 cron_expr: Some("0 */5 * * *".into()),
                 agy_quota_group: None,
+                codex_limit_id: None,
                 reset_margin_min: None,
                 prompt: Some("继续".into()),
                 button_keywords: None,
@@ -635,6 +733,7 @@ mod tests {
                 fire_at: None,
                 cron_expr: None,
                 agy_quota_group: None,
+                codex_limit_id: None,
                 reset_margin_min: None,
                 prompt: None,
                 button_keywords: None,
@@ -674,6 +773,7 @@ mod tests {
                 fire_at: None,
                 cron_expr: None,
                 agy_quota_group: None,
+                codex_limit_id: None,
                 reset_margin_min: None,
                 prompt: None,
                 button_keywords: None,
@@ -713,6 +813,7 @@ mod tests {
                 fire_at: None,
                 cron_expr: None,
                 agy_quota_group: None,
+                codex_limit_id: None,
                 reset_margin_min: None,
                 prompt: None,
                 button_keywords: None,

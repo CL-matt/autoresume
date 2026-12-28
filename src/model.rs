@@ -71,6 +71,10 @@ impl TargetApp {
         matches!(self, Self::Antigravity | Self::VscodeAntigravity)
     }
 
+    pub fn supports_codex_quota(self) -> bool {
+        matches!(self, Self::Codex | Self::VscodeCodex)
+    }
+
     pub fn default_action(self) -> ResumeAction {
         match self {
             // Codex desktop updated UI exposes a "Resume task" button after reset.
@@ -198,6 +202,8 @@ pub enum TriggerKind {
     Cron,
     /// Automatically track Antigravity's quota reset time via `agy usage --json`.
     AgyQuotaReset,
+    /// Recheck the selected account limit before resuming after a Codex reset.
+    CodexQuotaReset,
     /// Silently poll the target window in the background via read-only UIA and click as soon as the button appears.
     WatchButton,
 }
@@ -209,6 +215,7 @@ impl TriggerKind {
             Self::At => "at",
             Self::Cron => "cron",
             Self::AgyQuotaReset => "agy_quota_reset",
+            Self::CodexQuotaReset => "codex_quota_reset",
             Self::WatchButton => "watch_button",
         }
     }
@@ -219,6 +226,7 @@ impl TriggerKind {
             "at" | "alarm" => Some(Self::At),
             "cron" => Some(Self::Cron),
             "agy_quota_reset" | "after_reset" | "quota" => Some(Self::AgyQuotaReset),
+            "codex_quota_reset" => Some(Self::CodexQuotaReset),
             "watch_button" | "watch" | "listen" => Some(Self::WatchButton),
             _ => None,
         }
@@ -247,6 +255,12 @@ impl AgyQuotaGroup {
             "third_party" | "3p" | "claude" | "gpt" => Self::ThirdParty,
             _ => Self::Gemini,
         }
+    }
+}
+
+impl fmt::Display for AgyQuotaGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -414,6 +428,9 @@ pub struct Schedule {
     pub cron_expr: Option<String>,
     /// Antigravity quota group when `trigger_kind == TriggerKind::AgyQuotaReset`.
     pub agy_quota_group: AgyQuotaGroup,
+    /// Metered group key returned by Codex (independent of the UI display name).
+    pub codex_limit_id: String,
+    pub reset_margin_min: i64,
     /// Next UTC time when this schedule should fire.
     pub next_fire_at: Option<DateTime<Utc>>,
     /// Prompt text to paste and submit for `SendPrompt` / `ClickButtonOrPrompt`.
@@ -466,6 +483,8 @@ pub struct CreateScheduleRequest {
     pub cron_expr: Option<String>,
     /// Quota group when `trigger_kind == AgyQuotaReset`.
     pub agy_quota_group: Option<AgyQuotaGroup>,
+    /// Defaults to the main "codex" group.
+    pub codex_limit_id: Option<String>,
     /// Minutes after quota reset before firing (default: 2).
     pub reset_margin_min: Option<i64>,
     pub prompt: Option<String>,
@@ -528,7 +547,7 @@ impl WindowInfo {
     }
 }
 
-/// Summary of an Antigravity quota bucket returned by `agy usage --json`.
+/// One usage window within a quota group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaBucket {
     pub id: String,
@@ -540,13 +559,13 @@ pub struct QuotaBucket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuotaGroupStatus {
-    pub group: AgyQuotaGroup,
+pub struct QuotaGroupStatus<G = AgyQuotaGroup> {
+    pub group: G,
     pub name: String,
     pub buckets: Vec<QuotaBucket>,
-    /// True if either the 5h or weekly bucket is exhausted (<= 0.01).
+    /// Whether this group is currently blocked, using the provider's limits.
     pub exhausted: bool,
-    /// Earliest relevant reset time (prefers exhausted bucket's reset_time, else 5h reset_time).
+    /// Reset to wait for before checking this group again.
     pub next_reset_time: Option<DateTime<Utc>>,
 }
 
@@ -557,6 +576,14 @@ pub struct AgyQuotaSnapshot {
     pub error: Option<String>,
     pub checked_at: DateTime<Utc>,
     pub groups: Vec<QuotaGroupStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CodexQuotaSnapshot {
+    pub checked_at: DateTime<Utc>,
+    /// None means the server did not report a count. Zero is authoritative.
+    pub reset_cards: Option<u64>,
+    pub groups: Vec<QuotaGroupStatus<String>>,
 }
 
 #[cfg(test)]
