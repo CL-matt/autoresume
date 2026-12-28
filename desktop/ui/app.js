@@ -4,7 +4,7 @@
 
   const $ = (id) => document.getElementById(id);
 
-  let state = {
+  const state = {
     open: false,
     dashboard: null,
     quotas: { agy: {}, codex: {} },
@@ -14,7 +14,12 @@
     vscodeExt: "vscode_antigravity",
     triggerKind: "countdown",
     activeBtab: "schedules",
-    theme: "dark",
+    theme: "light",
+    drafts: new Map(),
+    windows: new Map(),
+    editing: null,
+    quotaGroup: null,
+    expanded: new Set(),
   };
 
   let toastTimer = null;
@@ -85,19 +90,198 @@
       `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  const paths = {
+    brand: "M16.5 3.9a9.25 9.25 0 1 1-9 0",
+    codex: "m4 6 6 6-6 6m8-1h8",
+    antigravity: "M2 18c5 0 5-13 10-13s5 13 10 13M8.5 16l3.5-4 3.5 4",
+    vscode: "m3 7 3-2 14 12V3l-4 2L3 17l3 2 10-9m4 7v4l-4-2L3 7",
+    window: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1ZM3 9h18M6 6.5h.2M9 6.5h.2",
+    pin: "m13 3 8 8m-7-7L8 9l-3 .5-2 2L12.5 21l2-2 .5-3 5-6M8 16l-5 5",
+    moon: "M20.5 14.5A9 9 0 0 1 9.5 3.5a9 9 0 1 0 11 11Z",
+    sun: "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+    minus: "M4 12h16",
+    plus: "M4 12h16M12 4v16",
+    refresh: "M20 5v5h-5m5 0a8 8 0 1 0-.8 6",
+    down: "m6 9 6 6 6-6",
+    target: "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v5m0 10v5M2 12h5m10 0h5M12 12h.1",
+    scan: "M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M2 12h20",
+    x: "M5 5l14 14m0-14L5 19",
+    pause: "M8 5v14m8-14v14",
+    play: "M6 4v16l13-8Z",
+  };
+  function icon(name) {
+    const play = name === "brand" ? '<path stroke="none" fill="currentColor" d="M9 6.5v11l9-5.5Z"/>' : "";
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${name === "brand" ? 2.6 : 1.8}" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/>${play}</svg>`;
+  }
+  document.querySelectorAll("[data-icon]").forEach((el) => { el.innerHTML = icon(el.dataset.icon); });
+
+  const appNames = { codex: "Codex", antigravity: "Antigravity", vscode_codex: "VS · Codex", vscode_antigravity: "VS · AGY" };
+  const hostOf = (app) => isVscode(app) ? "vscode" : app;
+  const isLive = (s) => ["pending", "waiting_reset", "running"].includes(s.state);
+  const isListed = (s) => isLive(s) || s.state === "paused";
+  const taskTime = (s) => s.trigger_kind !== "watch_button" && s.next_fire_at ? Date.parse(s.next_fire_at) : Infinity;
+  const press = (el, active) => el.setAttribute("aria-pressed", String(active));
+
   function applyTheme(theme) {
-    state.theme = theme === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", state.theme);
+    state.theme = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = state.theme;
+    $("btn-theme").innerHTML = icon(state.theme === "dark" ? "sun" : "moon");
   }
 
+  let pendingResize = 0;
+  let lastHeight = 0;
+  function panelHeight() {
+    $("card").style.maxHeight = `${Math.max(280, Math.min(760, screen.availHeight - 60))}px`;
+    return Math.ceil($("card").getBoundingClientRect().height);
+  }
   function syncPanelHeight() {
-    if (!state.open) return;
-    requestAnimationFrame(() => {
-      const card = $("card");
-      if (!card) return;
-      const h = Math.ceil(card.getBoundingClientRect().height);
-      if (h > 200) invoke("resize_panel", { height: h }).catch(() => {});
+    if (!state.open || pendingResize) return;
+    pendingResize = requestAnimationFrame(() => {
+      pendingResize = 0;
+      if (!state.open) return;
+      const height = panelHeight();
+      if (height > 200 && height !== lastHeight) {
+        lastHeight = height;
+        invoke("resize_panel", { height }).catch(() => {});
+      }
     });
+  }
+  new ResizeObserver(syncPanelHeight).observe($("card"));
+
+  function taskStatus(s) {
+    if (s.state === "running") return "执行中";
+    if (s.state === "paused") return "已暂停";
+    if (s.trigger_kind === "watch_button") return "监听中";
+    return s.next_fire_at ? formatCountdown(s.next_fire_at) : "等重置";
+  }
+
+  function updatePillView() {
+    if (state.open) return;
+    const dash = state.dashboard;
+    const active = dash?.active_window?.target_app;
+    const app = isVscode(active) ? state.vscodeExt : active || state.selectedTargetApp;
+    const tasks = (dash?.schedules || []).filter(isListed).sort((a, b) =>
+      Number(isLive(b)) - Number(isLive(a)) || taskTime(a) - taskTime(b));
+    const groups = new Map();
+    for (const task of tasks) {
+      if (!groups.has(task.target_app)) groups.set(task.target_app, []);
+      groups.get(task.target_app).push(task);
+    }
+    const items = [...groups.entries()];
+    let html = `<span class="pill-item">${badgeOf(app)}<span class="hint">添加任务</span></span>`;
+    if (dash?.scheduler_paused) {
+      html = '<span class="pill-item warn">调度已暂停</span>';
+    } else if (items.length) {
+      html = items.slice(0, 2).map(([key, group]) => {
+        const count = group.length > 1 ? ` ×${group.length}` : "";
+        return `<span class="pill-item">${badgeOf(key)}${count}<time>${taskStatus(group[0])}</time></span>`;
+      }).join("") + (items.length > 2 ? `<small>+${items.length - 2}</small>` : "");
+    }
+    const content = $("pill-content");
+    if (content.innerHTML !== html) content.innerHTML = html;
+    const tips = tasks.map((s) => `${appNames[s.target_app]} · ${s.session_label || s.window_title || s.id.slice(0, 8)} · ${taskStatus(s)}`);
+    $("pill").title = [...tips, "点击打开面板，拖动调整位置"].join("\n");
+    syncPillWidth();
+  }
+
+  // Keep the entire unsaved form, including hidden fields, local to this app and HWND.
+  const inputs = [...document.querySelectorAll(".setup input, .setup textarea, .setup select")]
+    .filter((el) => !["window-select", "quota-group"].includes(el.id));
+  const readForm = () => Object.fromEntries(inputs.map((el) =>
+    [el.id, el.type === "checkbox" ? el.checked : el.value]));
+  const defaults = readForm();
+
+  function setAdvanced(open) {
+    $("advanced").hidden = !open;
+    $("more").setAttribute("aria-expanded", String(open));
+    if (!open) $("uia-drawer").hidden = true;
+    syncPanelHeight();
+  }
+
+  function switchTarget(app, hwnd) {
+    const key = `${app}:${hwnd}`;
+    if (state.editing === key) return;
+    if (state.editing) {
+      state.drafts.set(state.editing, {
+        fields: readForm(), kind: state.triggerKind, advanced: !$("advanced").hidden,
+        group: state.quotaGroup, previousAction: state.previousAction,
+      });
+    }
+    state.editing = key;
+    state.selectedTargetApp = app;
+    state.selectedHwnd = hwnd;
+    state.windows.set(hostOf(app), hwnd);
+    if (isVscode(app)) state.vscodeExt = app;
+    const draft = state.drafts.get(key);
+    const fields = draft?.fields || {
+      ...defaults, "action-select": defaultActionFor(app), "btn-keywords": defaultButtonsFor(app),
+      "sidebar-side": app === "vscode_codex" ? "right" : "auto",
+      "prompt-text": state.dashboard?.default_prompt || "继续",
+    };
+    for (const el of inputs) el[el.type === "checkbox" ? "checked" : "value"] = fields[el.id];
+    if (!draft) setDefaultAtInput(30);
+    state.quotaGroup = draft?.group || (quotaSource() === "agy" ? "gemini" : null);
+    state.previousAction = draft?.previousAction || defaultActionFor(app);
+    state.triggerKind = draft?.kind || "countdown";
+    $("uia-drawer").hidden = true;
+    setAdvanced(!!draft?.advanced);
+    selectTriggerTab(state.triggerKind);
+    renderQuota();
+    if (state.open) ensureQuota();
+  }
+
+  function targetWindows(app) {
+    return (state.dashboard?.windows || []).filter((w) => hostOf(w.target_app) === hostOf(app));
+  }
+
+  function selectApp(app, preferred) {
+    const windows = targetWindows(app);
+    const remembered = preferred ?? state.windows.get(hostOf(app));
+    const win = windows.find((w) => w.hwnd === remembered) || windows[0];
+    switchTarget(app, win?.hwnd || 0);
+    renderTarget();
+    updatePillView();
+  }
+
+  function renderTarget() {
+    const app = state.selectedTargetApp;
+    const windows = targetWindows(app);
+    const sel = $("window-select");
+    const options = windows.map((w) => [String(w.hwnd), w.title || appNames[app]]);
+    const missing = !windows.some((w) => w.hwnd === state.selectedHwnd);
+    if (missing) options.unshift([String(state.selectedHwnd), state.selectedHwnd
+      ? "原窗口已关闭，请重新选择窗口" : "尚未绑定窗口，执行时自动查找"]);
+    const serialized = JSON.stringify(options);
+    if (sel.dataset.options !== serialized) {
+      sel.replaceChildren(...options.map(([id, title]) => new Option(title, id)));
+      sel.dataset.options = serialized;
+    }
+    sel.value = String(state.selectedHwnd);
+    sel.title = sel.selectedOptions[0]?.text || "选择窗口";
+    sel.parentElement.classList.toggle("missing", missing);
+    $("btn-pick-point").disabled = missing;
+    $("btn-inspect-uia").disabled = missing;
+    $("vscode-bar").hidden = !isVscode(app);
+    $("sidebar-row").hidden = !isVscode(app);
+    press($("vs-agy"), app === "vscode_antigravity");
+    press($("vs-codex"), app === "vscode_codex");
+    document.querySelectorAll("[data-app]").forEach((btn) => {
+      press(btn, hostOf(app) === btn.dataset.app);
+      const n = (state.dashboard?.schedules || []).filter((s) => isListed(s) && hostOf(s.target_app) === btn.dataset.app).length;
+      const count = btn.querySelector("small");
+      count.textContent = n;
+      count.hidden = !n;
+    });
+    updateCalibrationStatus();
+    updateEta();
+  }
+
+  function updateActionFields() {
+    const act = $("action-select").value;
+    $("cfg-button").hidden = act === "send_prompt";
+    $("wait-row").hidden = act !== "click_button";
+    $("cfg-prompt").hidden = act === "click_button" && !$("fallback-prompt").checked;
+    syncPanelHeight();
   }
 
   function syncPillWidth() {
@@ -108,79 +292,6 @@
       const w = Math.ceil(pill.getBoundingClientRect().width);
       if (w >= 90) invoke("resize_pill", { width: w }).catch(() => {});
     });
-  }
-
-  function updatePillView() {
-    const dash = state.dashboard;
-    const activeWin = dash?.active_window;
-    const app = activeWin?.target_app === "vscode_antigravity"
-      ? state.vscodeExt
-      : (activeWin?.target_app || state.selectedTargetApp);
-
-    $("pill-app").textContent = badgeOf(app);
-
-    const activeSchedules = (dash?.schedules || []).filter(
-      (s) => s.state === "pending" || s.state === "waiting_reset"
-    );
-    const watchingCount = activeSchedules.filter((s) => s.trigger_kind === "watch_button").length;
-    const nextTimed = activeSchedules
-      .filter((s) => s.trigger_kind !== "watch_button" && s.next_fire_at)
-      .sort((a, b) => new Date(a.next_fire_at) - new Date(b.next_fire_at))[0];
-
-    const dot = $("pill-dot");
-    dot.classList.remove("armed", "watching", "paused");
-    if (dash?.scheduler_paused) {
-      dot.classList.add("paused");
-      $("pill-text").textContent = "已暂停";
-      $("pill-countdown").hidden = true;
-    } else if (nextTimed) {
-      dot.classList.add(watchingCount > 0 ? "watching" : "armed");
-      $("pill-text").textContent = watchingCount > 0 ? `监听+${activeSchedules.length - watchingCount}` : `${activeSchedules.length}条`;
-      $("pill-countdown").textContent = formatCountdown(nextTimed.next_fire_at);
-      $("pill-countdown").hidden = false;
-    } else if (watchingCount > 0) {
-      dot.classList.add("watching");
-      $("pill-text").textContent = `静默监听 (${watchingCount})`;
-      $("pill-countdown").hidden = true;
-    } else {
-      $("pill-text").textContent = "定时恢复";
-      $("pill-countdown").hidden = true;
-    }
-    syncPillWidth();
-  }
-
-  function updateTargetControls(resetActionDefaults = false) {
-    const app = state.selectedTargetApp;
-    $("vscode-bar").hidden = !isVscode(app);
-    $("vs-agy").classList.toggle("active", app === "vscode_antigravity");
-    $("vs-codex").classList.toggle("active", app === "vscode_codex");
-    $("sidebar-row").hidden = !isVscode(app);
-
-    if (resetActionDefaults) {
-      const defAction = defaultActionFor(app);
-      $("action-select").value = defAction;
-      $("btn-keywords").value = defaultButtonsFor(app);
-      $("sidebar-side").value = app === "vscode_codex" ? "right" : "auto";
-    }
-
-    updateActionFields();
-    updateCalibrationStatus();
-    if (state.open) {
-      const cache = state.quotas[quotaSource()];
-      if (!cache.loading && (!cache.updated || Date.now() - cache.updated >= 60000)) {
-        refreshQuota();
-      } else if (resetActionDefaults) {
-        renderQuota();
-      }
-    }
-    syncPanelHeight();
-  }
-
-  function updateActionFields() {
-    const act = $("action-select").value;
-    $("cfg-button").hidden = act === "send_prompt";
-    $("cfg-prompt").hidden = act === "click_button" && !$("fallback-prompt").checked;
-    syncPanelHeight();
   }
 
   function updateCalibrationStatus() {
@@ -196,55 +307,99 @@
   }
 
   function selectTriggerTab(kind) {
-    const leavingWatch = state.triggerKind === "watch_button" && kind !== "watch_button";
-    state.triggerKind = kind;
-    document.querySelectorAll("#trigger-tabs .tab").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.trigger === kind);
-    });
-    ["countdown", "at", "cron", "quota_reset", "watch_button"].forEach((k) => {
-      $(`pane-${k}`).hidden = k !== kind;
-    });
-    if (kind === "watch_button") {
+    if (kind === "watch_button" && state.triggerKind !== kind) {
+      state.previousAction = $("action-select").value;
       $("action-select").value = "click_button";
-      updateActionFields();
-      $("btn-schedule").textContent = "开始后台静默监听";
-    } else {
-      if (leavingWatch) {
-        $("action-select").value = defaultActionFor(state.selectedTargetApp);
-        updateActionFields();
-      }
-      $("btn-schedule").textContent = kind === "quota_reset" ? "预约重置后恢复" : "开始计时 · 预约";
+    } else if (state.triggerKind === "watch_button" && kind !== state.triggerKind) {
+      $("action-select").value = state.previousAction;
     }
+    state.triggerKind = kind;
+    document.querySelectorAll("[data-trigger]").forEach((btn) => {
+      const active = btn.dataset.trigger === kind;
+      press(btn, active);
+      $(`pane-${btn.dataset.trigger}`).hidden = !active;
+    });
     if (kind === "cron") updateCronPreview();
-    if (kind === "countdown") updateCountdownEta();
-    updateQuotaEta();
-    syncPanelHeight();
+    updateActionFields();
+    updateEta();
   }
 
-  function updateCountdownEta() {
-    const mins = parseFloat($("in-minutes").value);
-    if (!Number.isFinite(mins) || mins <= 0) {
-      $("countdown-eta").textContent = "";
-      return;
+  function selectedGroup() {
+    return state.quotas[quotaSource()].data?.groups?.find((g) => g.group === state.quotaGroup);
+  }
+
+  function updateEta() {
+    const kind = state.triggerKind;
+    let hint = "";
+    let allowed = !state.submitting && (!state.selectedHwnd ||
+      targetWindows(state.selectedTargetApp).some((w) => w.hwnd === state.selectedHwnd));
+    const eta = (ms) => `预计 ${formatLocalShort(new Date(ms))}`;
+    if (kind === "countdown") {
+      const mins = $("in-minutes").valueAsNumber;
+      document.querySelectorAll("[data-min]").forEach((b) => press(b, Number(b.dataset.min) === mins));
+      if ($("in-minutes").checkValidity() && Number.isFinite(new Date(Date.now() + mins * 60000).getTime())) {
+        hint = eta(Date.now() + mins * 60000);
+      } else {
+        hint = "请填写有效分钟数";
+        allowed = false;
+      }
+    } else if (kind === "at") {
+      if (!(Date.parse($("at-datetime").value) > Date.now())) {
+        allowed = false;
+        hint = "请选择未来时间";
+      }
+    } else if (kind === "watch_button") {
+      hint = "请保持窗口未最小化";
+      const secs = $("watch-interval").valueAsNumber;
+      document.querySelectorAll("[data-sec]").forEach((b) => press(b, Number(b.dataset.sec) === secs));
+      allowed &&= $("watch-interval").checkValidity();
+    } else if (kind === "quota_reset") {
+      const group = selectedGroup();
+      const cache = state.quotas[quotaSource()];
+      const reset = Date.parse(group?.next_reset_time);
+      $("reset-hint").textContent = group?.name || (quotaSource() === "agy" ? $("quota-group").selectedOptions[0]?.text : "");
+      $("reset-hint").title = $("reset-hint").textContent;
+      if (!$("reset-margin").checkValidity()) {
+        hint = "请输入 0–30 分钟";
+        allowed = false;
+      } else if (cache.loading) {
+        hint = "正在读取额度";
+        allowed = false;
+      } else if (reset > Date.now()) {
+        hint = eta(reset + $("reset-margin").valueAsNumber * 60000);
+      } else if (quotaSource() === "agy") {
+        hint = "等待重置时间";
+      } else {
+        hint = "暂无重置时间";
+        allowed = false;
+      }
     }
-    const target = new Date(Date.now() + mins * 60000);
-    $("countdown-eta").textContent = `预计 ${formatLocalShort(target.toISOString())}`;
+    $("eta").textContent = hint;
+    $("btn-schedule").disabled = !allowed;
+    $("submit-label").textContent = state.submitting ? "正在添加…" : `添加 ${appNames[state.selectedTargetApp]} 任务`;
   }
 
+  let cronRequest = 0;
   async function updateCronPreview() {
+    const id = ++cronRequest;
     const expr = $("cron-input").value.trim();
+    const preview = $("cron-preview");
     if (!expr) {
-      $("cron-preview").textContent = "请输入 5 段或 6 段 Cron 表达式";
+      preview.textContent = "请输入 Cron 表达式";
       return;
     }
     try {
       const next = await invoke("preview_cron", { expr });
-      $("cron-preview").textContent = `下次触发：${next.join(" · ")}`;
+      if (id === cronRequest) preview.textContent = `下次触发 ${next.join(" · ")}`;
     } catch (err) {
-      $("cron-preview").textContent = `表达式无效：${err}`;
+      if (id === cronRequest) preview.textContent = `表达式无效 ${err}`;
     }
   }
 
+  function ensureQuota() {
+    const cache = state.quotas[quotaSource()];
+    if (!cache.updated || Date.now() - cache.updated >= 60000) refreshQuota();
+  }
   async function refreshQuota() {
     const source = quotaSource();
     const cache = state.quotas[source];
@@ -263,214 +418,134 @@
   }
 
   function renderQuota() {
-    const source = quotaSource();
-    const codex = source === "codex";
-    const { data: q, loading } = state.quotas[source];
+    const codex = quotaSource() === "codex";
+    const { data: q, loading } = state.quotas[quotaSource()];
     const rows = $("quota-rows");
-    $("quota-title").textContent = codex ? "Codex 剩余额度" : "AGY 剩余额度";
+    const groups = q?.groups || [];
+    const select = $("quota-group");
+    const choices = codex ? groups.map((g) => [g.group, g.name]) :
+      [["gemini", "Gemini"], ["third_party", "Claude / GPT"]];
+    if (!state.quotaGroup && choices.length) state.quotaGroup = choices[0][0];
+    const missing = codex && choices.length && !selectedGroup();
+    if (missing) choices.unshift(["", "请重新选择"]);
+    select.replaceChildren(...choices.map(([id, name]) => new Option(name, id)));
+    select.value = missing ? "" : state.quotaGroup || "";
+    select.hidden = choices.length < 2;
+    $("cards").hidden = !codex || !q || q.available === false;
+    $("cards").textContent = q?.reset_cards == null ? "重置卡未知" : `重置卡 ${q.reset_cards}`;
     $("quota-updated").textContent = q?.checked_at ? formatLocalShort(q.checked_at).slice(-5) + " 更新" : "";
-    $("btn-refresh-quota").disabled = loading;
-    $("btn-refresh-quota").textContent = loading ? "查询中…" : "↻ 刷新";
-    $("agy-group-row").hidden = codex;
-    $("codex-group-row").hidden = !codex || !(q?.groups?.length > 1);
+    $("btn-refresh-quota").disabled = !!loading;
+    const group = selectedGroup();
     if (!q || q.available === false) {
       rows.textContent = loading ? "正在读取额度…" : (q?.error || "额度暂不可用");
-    } else if (codex) {
-      const cards = q.reset_cards == null ? "未知" : `${q.reset_cards} 张`;
-      $("quota-title").textContent += ` · 重置卡 ${cards}`;
-      const select = $("codex-group");
-      const chosen = select.value || state.quotas.codex.selectedGroup;
-      state.quotas.codex.selectedGroup = chosen;
-      select.replaceChildren(...q.groups.map((g) => new Option(g.name, g.group)));
-      if (chosen && q.groups.length && !q.groups.some((g) => g.group === chosen)) {
-        // Never silently switch the user's intended meter after a refresh.
-        select.add(new Option("原额度组不可用，请重新选择", ""), 0);
-        select.value = "";
-        $("codex-group-row").hidden = false;
-      } else if (chosen) {
-        select.value = chosen;
-      }
-      rows.innerHTML = q.groups.map((g) => {
-        const label = q.groups.length > 1 || g.group !== "codex"
-          ? `<div class="mini-label">${escapeHtml(g.name)}</div>` : "";
-        return label + g.buckets.map((b) => {
-          const pct = Math.round(b.remaining_fraction * 1000) / 10;
-          const cls = pct === 0 ? "quota-zero" : (pct <= 20 ? "quota-low" : "");
-          const windowName = escapeHtml(b.window);
-          const reset = b.reset_time ? `重置 ${formatLocalShort(b.reset_time)}` : "暂无重置时间";
-          return `<div class="quota-window">
-            <span>${windowName}</span>
-            <progress class="${cls}" value="${pct}" max="100" aria-label="${windowName}剩余额度"></progress>
-            <strong class="${cls}">${pct}%</strong>
-            <time>${reset}</time>
-          </div>`;
-        }).join("");
-      }).join("") || "本次仅返回了重置卡信息";
+    } else if (!group?.buckets.length) {
+      rows.textContent = missing ? "原额度组不可用，请重新选择。" : "当前账号未提供该组额度";
     } else {
-      rows.innerHTML = q.groups.map((g) => {
-        const b5 = g.buckets.find((b) => b.window === "5h");
-        const bw = g.buckets.find((b) => b.window === "weekly");
-        const p5 = b5 ? Math.round(b5.remaining_fraction * 100) : 100;
-        const pw = bw ? Math.round(bw.remaining_fraction * 100) : 100;
-        const cls = p5 <= 1 || pw <= 1 ? "quota-zero" : (p5 <= 20 || pw <= 20 ? "quota-low" : "");
-        const resetTxt = g.next_reset_time ? `重置 ${formatLocalShort(g.next_reset_time)}` : "满额";
-        return `<div class="quota-line"><span>${g.group === "gemini" ? "Gemini" : "Claude/GPT"}</span><span class="${cls}">5h ${p5}% · 周 ${pw}% · ${resetTxt}</span></div>`;
+      rows.innerHTML = group.buckets.map((b) => {
+        const pct = Math.round(b.remaining_fraction * 1000) / 10;
+        const cls = pct === 0 ? "none" : (pct <= 20 ? "low" : "");
+        const period = escapeHtml(({weekly:"7 天", "5h":"5 小时", daily:"1 天"})[b.window] || b.window || b.name);
+        const reset = b.reset_time ? `重置 ${formatLocalShort(b.reset_time)}` : "暂无重置时间";
+        return `<div class="quota-line ${cls}"><span>${period}</span>
+          <progress value="${pct}" max="100" aria-label="${period}剩余额度"></progress>
+          <b>${pct}%</b><time>${reset}</time></div>`;
       }).join("");
     }
-    updateQuotaEta();
+    updateEta();
     syncPanelHeight();
   }
 
-  function updateQuotaEta() {
-    $("btn-schedule").disabled = state.submitting;
-    if (state.triggerKind !== "quota_reset") return;
-    const codex = quotaSource() === "codex";
-    const { data, loading } = state.quotas[quotaSource()];
-    const group = $(codex ? "codex-group" : "quota-group").value;
-    const found = data?.groups?.find((g) => g.group === group);
-    const reset = Date.parse(found?.next_reset_time);
-    const eta = $("quota-gate-eta");
-    if (!$("reset-margin").checkValidity()) {
-      eta.textContent = "请输入 0–30 的整数";
-      $("btn-schedule").disabled = true;
-    } else if (codex && (loading || !(reset > Date.now()))) {
-      eta.textContent = loading ? "正在查询…" : "暂无重置时间";
-      $("btn-schedule").disabled = true;
-    } else if (Number.isFinite(reset)) {
-      const fire = new Date(reset + Number($("reset-margin").value || 2) * 60000);
-      eta.textContent = `预计 ${formatLocalShort(fire.toISOString())}`;
-    } else {
-      eta.textContent = "当前无重置倒计时";
-    }
+  const triggerNames = {
+    countdown: "倒计时", at: "定时", cron: "Cron", watch_button: "静默监听",
+    agy_quota_reset: "额度重置", codex_quota_reset: "额度重置",
+  };
+  function actionButton(s, act, title, symbol) {
+    const name = escapeHtml(`${title} ${appNames[s.target_app]} ${s.session_label || s.window_title}`.trim());
+    const cls = symbol ? "icon" : `text-btn ${["cancel","delete"].includes(act) ? "danger" : ""}`;
+    const expanded = act === "expand" ? `aria-expanded="${state.expanded.has(s.id)}"` : "";
+    return `<button class="${cls}" data-id="${escapeHtml(s.id)}" data-act="${act}" title="${title}" aria-label="${name}" ${expanded}>${
+      symbol ? `<i data-icon="${symbol}">${icon(symbol)}</i>` : title}</button>`;
   }
 
-  function renderWindowDropdown(preferActive) {
-    const sel = $("window-select");
-    const wins = state.dashboard?.windows || [];
-    const active = state.dashboard?.active_window;
-    sel.innerHTML = "";
-
-    if (wins.length === 0) {
-      // Allow creating schedules even before opening target apps.
-      [
-        { hwnd: 0, app: "codex", label: "Codex 桌面端（未检测到窗口）" },
-        { hwnd: 0, app: "antigravity", label: "Antigravity 桌面端（未检测到窗口）" },
-        { hwnd: 0, app: state.vscodeExt, label: "VS Code 侧边栏（未检测到窗口）" },
-      ].forEach((opt) => {
-        const el = document.createElement("option");
-        el.value = `${opt.hwnd}|${opt.app}`;
-        el.textContent = opt.label;
-        sel.appendChild(el);
-      });
-      state.selectedHwnd = 0;
-      sel.value = `0|${state.selectedTargetApp}`;
-      return;
-    }
-
-    wins.forEach((w) => {
-      const el = document.createElement("option");
-      const appVal = isVscode(w.target_app) ? state.vscodeExt : w.target_app;
-      el.value = `${w.hwnd}|${appVal}`;
-      const shortTitle = w.title.length > 34 ? `${w.title.slice(0, 34)}…` : w.title;
-      el.textContent = `[${badgeOf(appVal)}] ${shortTitle}`;
-      sel.appendChild(el);
-    });
-
-    const selected = !preferActive && wins.find((w) => w.hwnd === state.selectedHwnd);
-    const preferred = selected || wins.find((w) => w.hwnd === active?.hwnd) || wins[0];
-    if (preferred) {
-      const appVal = isVscode(preferred.target_app) ? state.vscodeExt : preferred.target_app;
-      const targetVal = `${preferred.hwnd}|${appVal}`;
-      if ([...sel.options].some((o) => o.value === targetVal)) {
-        sel.value = targetVal;
-      }
-      state.selectedHwnd = preferred.hwnd;
-      state.selectedTargetApp = appVal;
-    }
+  function appSymbol(app) {
+    return `<span class="symbol ${app}">${icon(hostOf(app))}</span>`;
   }
 
-  function renderSchedules() {
+  function renderTask(s) {
+    const live = isLive(s);
+    const paused = s.state === "paused";
+    const running = s.state === "running";
+    const expand = state.expanded.has(s.id);
+    const action = s.action === "click_button" ? "点击按钮" : s.action === "send_prompt" ? "发送提示词" : "按钮优先";
+    const name = s.session_label || s.window_title;
+    const trigger = triggerNames[s.trigger_kind];
+    const group = s.trigger_kind === "agy_quota_reset"
+      ? (s.agy_quota_group === "third_party" ? "Claude / GPT" : "Gemini")
+      : s.trigger_kind === "codex_quota_reset" ? s.codex_limit_id : "";
+    const rule = group ? `${trigger} · ${group} · 等待 ${s.reset_margin_min} 分钟`
+      : s.trigger_kind === "watch_button" ? `每 ${s.watch_interval_secs} 秒${s.watch_continuous ? "持续" : ""}监听`
+      : s.cron_expr || trigger;
+    const next = s.next_fire_at && s.trigger_kind !== "watch_button" ? ` · ${formatLocalShort(s.next_fire_at)}` : "";
+    const status = live || paused ? taskStatus(s) : stateLabel(s.state);
+    const controls = running ? "" : paused ? actionButton(s,"resume","恢复","play") : live ? actionButton(s,"pause","暂停","pause") : "";
+    const message = s.action === "click_button" ? (s.button_keywords || []).join(" / ") : s.prompt;
+    return `<article class="entry" data-task="${escapeHtml(s.id)}">
+      <div class="row">
+        ${appSymbol(s.target_app)}
+        <div class="grow">
+          <div class="name" title="${escapeHtml(s.window_title)}">${appNames[s.target_app]}${name ? " · " + escapeHtml(name) : ""}</div>
+          <div class="meta">${trigger} · ${action}${next}</div>
+        </div>
+        <time class="${paused ? "warn" : s.state === "failed" ? "danger" : ""}">${status}</time>
+        ${controls}${actionButton(s,"expand",expand ? "收起" : "任务详情","down")}
+      </div>
+      ${expand ? `<div class="info">
+        <div>${escapeHtml(s.window_title || "执行时自动查找窗口")}</div>
+        <div>${escapeHtml(rule)} · ${escapeHtml(message)}</div>
+        <div>${escapeHtml(s.last_message)}</div>
+        ${running ? "" : `<div class="actions">
+          ${actionButton(s,"dry","演练")}${actionButton(s,"trigger","立即执行")}
+          <span class="space"></span>${live || paused ? actionButton(s,"cancel","取消任务") : actionButton(s,"delete","删除记录")}
+        </div>`}
+      </div>` : ""}
+    </article>`;
+  }
+
+  let lastTasks = "";
+  function renderSchedules(force = false) {
     const list = $("list-schedules");
     const items = state.dashboard?.schedules || [];
-    const activeCount = items.filter((s) => s.state === "pending" || s.state === "waiting_reset").length;
-    $("btab-schedules").textContent = `计划列表 (${activeCount})`;
-    $("btn-toggle-global-pause").textContent = state.dashboard?.scheduler_paused ? "恢复调度" : "暂停调度";
+    const paused = state.dashboard?.scheduler_paused;
+    $("paused").hidden = !paused;
+    $("btn-toggle-global-pause").innerHTML = `${icon(paused ? "play" : "pause")}${paused ? "全部恢复" : "全部暂停"}`;
+    const key = JSON.stringify(items);
+    if (!force && key === lastTasks) return;
+    lastTasks = key;
+    const pending = items.filter(isListed).sort((a,b) => taskTime(a) - taskTime(b));
+    const history = items.filter((s) => !isListed(s));
+    $("count").textContent = pending.length;
+    const html = pending.map(renderTask).join("") || '<div class="empty">暂无待执行任务</div>';
+    const wasOpen = list.querySelector("details")?.open;
+    list.innerHTML = html + (history.length ? `<details ${wasOpen ? "open" : ""}><summary>历史任务 · ${history.length}</summary>${history.map(renderTask).join("")}</details>` : "");
+  }
 
-    if (items.length === 0) {
-      list.innerHTML = `<div class="empty-state">暂无预约计划 · 在上方设置倒计时、闹钟或 Cron 即可自动恢复</div>`;
-      return;
+  function tickTasks() {
+    const byId = new Map(state.dashboard.schedules.map((s) => [s.id, s]));
+    for (const row of $("list-schedules").querySelectorAll("[data-task]")) {
+      const task = byId.get(row.dataset.task);
+      if (task && isLive(task)) row.querySelector("time").textContent = taskStatus(task);
     }
-
-    list.innerHTML = items
-      .slice(0, 20)
-      .map((s) => {
-        const isActive = s.state === "pending" || s.state === "waiting_reset";
-        const isPaused = s.state === "paused";
-        const isWatch = s.trigger_kind === "watch_button";
-        const isCodexReset = s.trigger_kind === "codex_quota_reset";
-        const cd = isActive && isWatch
-          ? (s.last_message || `每 ${s.watch_interval_secs || 15}s 静默监听`)
-          : (isActive && s.next_fire_at
-              ? `剩 ${formatCountdown(s.next_fire_at)} (${formatLocalShort(s.next_fire_at)})`
-              : (s.last_message || s.state));
-        const actionDesc = s.action === "click_button"
-          ? `点击按钮 [${(s.button_keywords || []).slice(0, 2).join("/")}]`
-          : s.action === "send_prompt"
-            ? `发送「${(s.prompt || "继续").slice(0, 14)}」`
-            : `按钮优先/发「${(s.prompt || "继续").slice(0, 10)}」`;
-        const extraBadge = isWatch
-          ? ` · 静默监听 ${s.watch_interval_secs || 15}s${s.watch_continuous ? "(持续)" : ""}`
-          : (s.cron_expr ? ` · Cron ${s.cron_expr}` : "");
-        return `
-          <div class="item-row">
-            <div class="item-top">
-              <span class="pill-badge">${badgeOf(s.target_app)}</span>
-              <span class="item-title" title="${escapeHtml(s.window_title)}">${escapeHtml(s.window_title || s.target_app)}</span>
-              <span class="status-tag st-${s.state}">${isActive && isWatch ? "监听中" : stateLabel(s.state)}</span>
-            </div>
-            <div class="item-meta">
-              <span>${escapeHtml(actionDesc)}${escapeHtml(extraBadge)}</span>
-              <span>${escapeHtml(cd)}</span>
-            </div>
-            ${isActive && isCodexReset ? `<div class="item-meta">${escapeHtml(s.codex_limit_id)} · ${escapeHtml(s.last_message)}</div>` : ""}
-            <div class="item-actions">
-              <button class="link-btn" data-act="trigger" data-id="${s.id}">▶ 立即执行</button>
-              <button class="link-btn" data-act="dry" data-id="${s.id}">演练</button>
-              ${isActive ? `<button class="link-btn" data-act="pause" data-id="${s.id}">暂停</button>` : ""}
-              ${isPaused ? `<button class="link-btn" data-act="resume" data-id="${s.id}">恢复</button>` : ""}
-              ${(isActive || isPaused) ? `<button class="link-btn danger" data-act="cancel" data-id="${s.id}">取消</button>` : `<button class="link-btn danger" data-act="delete" data-id="${s.id}">删除</button>`}
-            </div>
-          </div>
-        `;
-      })
-      .join("");
   }
 
   function renderLogs() {
-    const list = $("list-logs");
     const logs = state.dashboard?.logs || [];
-    if (logs.length === 0) {
-      list.innerHTML = `<div class="empty-state">暂无执行日志</div>`;
-      return;
-    }
-    list.innerHTML = logs
-      .map(
-        (l) => `
-      <div class="item-row">
-        <div class="item-top">
-          <span class="pill-badge">${badgeOf(l.target_app)}</span>
-          <span class="item-title">${escapeHtml(l.window_title || l.action_taken)}</span>
-          <span class="status-tag ${l.success ? "st-ok" : "st-err"}">${l.success ? "成功" : "失败"}</span>
-        </div>
-        <div class="item-meta">
-          <span>${escapeHtml(l.detail)}</span>
-          <span>${formatLocalShort(l.started_at)}</span>
-        </div>
-      </div>`
-      )
-      .join("");
+    $("list-logs").innerHTML = logs.map((l) => `<article class="entry">
+      <div class="row">${appSymbol(l.target_app)}
+        <div class="grow name">${appNames[l.target_app]} · ${escapeHtml(l.window_title || l.action_taken)}</div>
+        <span class="${l.success ? "good" : "danger"}">${l.success ? "成功" : "失败"}</span>
+        <span class="meta">${formatLocalShort(l.started_at)}</span>
+      </div><div class="info">${escapeHtml(l.detail)}</div></article>`).join("") || '<div class="empty">暂无执行记录</div>';
   }
-
   function stateLabel(st) {
     switch (st) {
       case "pending": return "等待中";
@@ -495,29 +570,35 @@
   function updateFloatModeButton() {
     const free = Boolean(state.dashboard?.free_float);
     const btn = $("btn-float-mode");
-    btn.textContent = free ? "📌" : "🧲";
-    btn.classList.toggle("active", free);
-    btn.title = free
-      ? "当前：屏幕自由悬浮（不依附、不自动隐藏）· 点击切换为依附窗口"
-      : "当前：自动依附目标窗口 · 点击切换为屏幕自由悬浮";
-    $("pill").title = free
-      ? "点击打开面板 · 自由悬浮模式（可拖到屏幕任意位置，不自动隐藏）"
-      : "点击打开面板 · 拖动吸附到当前窗口任意边角";
+    press(btn, free);
+    btn.title = free ? "切换为依附窗口" : "切换为自由悬浮";
   }
 
-  async function refreshDashboard(resetDefaults = false) {
+  let dashboardRequest = 0;
+  async function refreshDashboard(preferActive = false) {
+    const id = ++dashboardRequest;
     try {
-      const prevApp = state.selectedTargetApp;
-      state.dashboard = await invoke("get_dashboard_state");
-      applyTheme(state.dashboard.theme);
+      const dash = await invoke("get_dashboard_state");
+      if (id !== dashboardRequest) return;
+      state.dashboard = dash;
+      applyTheme(dash.theme);
       updateFloatModeButton();
-      renderWindowDropdown(resetDefaults);
+      const active = dash.active_window;
+      if (preferActive || !state.editing) {
+        const app = active?.target_app || state.selectedTargetApp;
+        selectApp(isVscode(app) ? state.vscodeExt : app, active?.hwnd);
+      } else {
+        renderTarget();
+      }
       renderSchedules();
       renderLogs();
       updatePillView();
-      updateTargetControls(resetDefaults || prevApp !== state.selectedTargetApp);
+      if (state.open) {
+        ensureQuota();
+        syncPanelHeight();
+      }
     } catch (err) {
-      showToast(`刷新失败: ${err}`);
+      showToast(`刷新失败 ${err}`);
     }
   }
 
@@ -525,13 +606,13 @@
     state.open = true;
     $("pill-wrap").hidden = true;
     $("panel").hidden = false;
-    setDefaultAtInput(30);
     await refreshDashboard(true);
-    const h = Math.ceil($("card").getBoundingClientRect().height) || 520;
-    await invoke("set_panel_open", { open: true, height: h });
+    if (!state.open) return;
+    renderQuota();
+    lastHeight = panelHeight();
+    await invoke("set_panel_open", { open: true, height: lastHeight });
     syncPanelHeight();
   }
-
   async function closePanel() {
     state.open = false;
     $("panel").hidden = true;
@@ -596,79 +677,59 @@
     await invoke("set_app_setting", { key: "ui_theme", value: next });
   });
 
+  $("pill").addEventListener("click", (e) => { if (!e.detail && !state.open) openPanel(); });
+  $("pill").addEventListener("pointercancel", () => { dragInfo = null; });
+  document.querySelectorAll("[data-app]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const app = btn.dataset.app === "vscode" ? state.vscodeExt : btn.dataset.app;
+      selectApp(app);
+    });
+  });
   $("window-select").addEventListener("change", () => {
-    const [hwndStr, app] = $("window-select").value.split("|");
-    state.selectedHwnd = parseInt(hwndStr || "0", 10);
-    state.selectedTargetApp = app || "codex";
-    updateTargetControls(true);
+    selectApp(state.selectedTargetApp, Number($("window-select").value));
   });
-
-  $("vs-agy").addEventListener("click", () => {
-    state.vscodeExt = "vscode_antigravity";
-    state.selectedTargetApp = "vscode_antigravity";
-    renderWindowDropdown(false);
-    updateTargetControls(true);
-  });
-
-  $("vs-codex").addEventListener("click", () => {
-    state.vscodeExt = "vscode_codex";
-    state.selectedTargetApp = "vscode_codex";
-    renderWindowDropdown(false);
-    updateTargetControls(true);
-  });
-
+  $("vs-agy").addEventListener("click", () => selectApp("vscode_antigravity"));
+  $("vs-codex").addEventListener("click", () => selectApp("vscode_codex"));
   $("btn-refresh-quota").addEventListener("click", refreshQuota);
-  $("quota-group").addEventListener("change", updateQuotaEta);
-  $("codex-group").addEventListener("change", updateQuotaEta);
-  $("reset-margin").addEventListener("input", updateQuotaEta);
-
-  document.querySelectorAll("#trigger-tabs .tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!btn.disabled) selectTriggerTab(btn.dataset.trigger);
-    });
+  $("quota-group").addEventListener("change", () => {
+    state.quotaGroup = $("quota-group").value;
+    renderQuota();
   });
-
-  document.querySelectorAll("#pane-countdown .chip").forEach((chip) => {
+  $("more").addEventListener("click", () => setAdvanced($("advanced").hidden));
+  document.querySelectorAll("[data-trigger]").forEach((btn) => {
+    btn.addEventListener("click", () => selectTriggerTab(btn.dataset.trigger));
+  });
+  document.querySelectorAll("[data-min], [data-sec]").forEach((chip) => {
     chip.addEventListener("click", () => {
-      document.querySelectorAll("#pane-countdown .chip").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-      $("in-minutes").value = chip.dataset.min;
-      updateCountdownEta();
+      const field = chip.dataset.min ? "in-minutes" : "watch-interval";
+      $(field).value = chip.dataset.min || chip.dataset.sec;
+      updateEta();
     });
   });
-
-  $("in-minutes").addEventListener("input", updateCountdownEta);
-
-  $("at-plus-15").addEventListener("click", () => setDefaultAtInput(15));
-  $("at-plus-60").addEventListener("click", () => setDefaultAtInput(60));
-
+  ["reset-margin", "in-minutes", "watch-interval", "at-datetime"].forEach((id) =>
+    $(id).addEventListener("input", updateEta));
+  $("at-plus-15").addEventListener("click", () => { setDefaultAtInput(15); updateEta(); });
+  $("at-plus-60").addEventListener("click", () => { setDefaultAtInput(60); updateEta(); });
   $("cron-input").addEventListener("input", updateCronPreview);
-  document.querySelectorAll(".cron-preset").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      $("cron-input").value = btn.dataset.cron;
+  $("cron-presets").addEventListener("change", () => {
+    const preset = $("cron-presets");
+    if (preset.value) {
+      $("cron-input").value = preset.value;
+      preset.value = "";
       updateCronPreview();
-    });
+    }
   });
-
-  document.querySelectorAll(".watch-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      document.querySelectorAll(".watch-chip").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-      $("watch-interval").value = chip.dataset.sec;
-    });
-  });
-
   $("action-select").addEventListener("change", updateActionFields);
   $("fallback-prompt").addEventListener("change", updateActionFields);
 
   $("btn-pick-point").addEventListener("click", async () => {
     showToast("请直接左键点击目标窗口里的按钮或侧边栏输入框（ESC 取消）…", 5000);
     try {
-      const res = await invoke("pick_target_point", { targetApp: state.selectedTargetApp });
+      const res = await invoke("pick_target_point", { targetApp: state.selectedTargetApp, hwnd: state.selectedHwnd });
       await refreshDashboard(false);
       showToast(res.message, 3800);
     } catch (err) {
-      showToast(`拾取失败: ${err}`);
+      showToast(`拾取失败 ${err}`);
     }
   });
 
@@ -709,8 +770,13 @@
   });
 
   async function submitSchedule() {
-    updateQuotaEta();
+    updateEta();
     if ($("btn-schedule").disabled) return;
+    if ($("action-select").value === "click_button" && !$("btn-wait").checkValidity()) {
+      setAdvanced(true);
+      $("btn-wait").reportValidity();
+      return;
+    }
     const isReset = state.triggerKind === "quota_reset";
     const source = quotaSource();
     const wins = state.dashboard?.windows || [];
@@ -719,7 +785,7 @@
       target_app: state.selectedTargetApp,
       window_hwnd: state.selectedHwnd,
       window_title: winObj ? winObj.title : "",
-      session_label: "",
+      session_label: $("task-label").value.trim(),
       action: $("action-select").value,
       trigger_kind: isReset ? `${source}_quota_reset` : state.triggerKind,
       in_minutes: state.triggerKind === "countdown" ? parseFloat($("in-minutes").value) : null,
@@ -728,8 +794,8 @@
           ? new Date($("at-datetime").value).toISOString()
           : null,
       cron_expr: state.triggerKind === "cron" ? $("cron-input").value.trim() : null,
-      agy_quota_group: isReset && source === "agy" ? $("quota-group").value : null,
-      codex_limit_id: isReset && source === "codex" ? $("codex-group").value : null,
+      agy_quota_group: isReset && source === "agy" ? state.quotaGroup : null,
+      codex_limit_id: isReset && source === "codex" ? state.quotaGroup : null,
       reset_margin_min: isReset ? Number($("reset-margin").value || 2) : null,
       prompt: $("prompt-text").value.trim() || "继续",
       button_keywords: $("btn-keywords")
@@ -739,9 +805,9 @@
       button_wait_secs: parseInt($("btn-wait").value || "45", 10),
       sidebar_side: $("sidebar-side").value,
       calibrated_point: null,
-      prefer_calibrated: $("prefer-calib").checked,
+      prefer_calibrated: !$("prefer-calib-wrap").hidden && $("prefer-calib").checked,
       keep_awake: $("keep-awake").checked,
-      fallback_to_prompt: $("fallback-prompt").checked,
+      fallback_to_prompt: $("action-select").value === "click_button" && $("fallback-prompt").checked,
       watch_interval_secs:
         state.triggerKind === "watch_button"
           ? parseInt($("watch-interval").value || "15", 10)
@@ -751,41 +817,47 @@
     };
 
     state.submitting = true;
-    $("btn-schedule").disabled = true;
+    updateEta();
+    const key = state.editing;
     try {
       const created = await invoke("create_schedule", { req });
-      await refreshDashboard(false);
-      if (created.trigger_kind === "watch_button") {
-        showToast(`已开启后台静默监听（每 ${created.watch_interval_secs}s 检测按钮）`);
-      } else {
-        showToast(`已预约成功！下次触发：${formatLocalShort(created.next_fire_at)}`);
+      if (state.editing === key && state.open) {
+        showList("schedules");
+        setAdvanced(false);
       }
+      await refreshDashboard(false);
+      const what = appNames[created.target_app];
+      const when = created.trigger_kind === "watch_button" ? "已开启静默监听" :
+        created.next_fire_at ? `已预约 ${formatLocalShort(created.next_fire_at)}` : "正在等待额度重置时间";
+      showToast(`${what} ${when}`);
     } catch (err) {
-      showToast(`预约失败：${err}`, 4200);
+      showToast(`预约失败 ${err}`, 4200);
     } finally {
       state.submitting = false;
-      updateQuotaEta();
+      updateEta();
     }
   }
 
   $("btn-schedule").addEventListener("click", submitSchedule);
   document.addEventListener("keydown", (e) => {
     if (!state.open) return;
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.repeat && !e.isComposing) {
+      e.preventDefault();
       submitSchedule();
     } else if (e.key === "Escape") {
       closePanel();
     }
   });
 
-  document.querySelectorAll(".btab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeBtab = btn.dataset.btab;
-      document.querySelectorAll(".btab").forEach((b) => b.classList.toggle("active", b === btn));
-      $("list-schedules").hidden = state.activeBtab !== "schedules";
-      $("list-logs").hidden = state.activeBtab !== "logs";
-      syncPanelHeight();
-    });
+  function showList(tab) {
+    state.activeBtab = tab;
+    document.querySelectorAll("[data-btab]").forEach((btn) => press(btn, btn.dataset.btab === tab));
+    $("list-schedules").hidden = tab !== "schedules";
+    $("list-logs").hidden = tab !== "logs";
+    syncPanelHeight();
+  }
+  document.querySelectorAll("[data-btab]").forEach((btn) => {
+    btn.addEventListener("click", () => showList(btn.dataset.btab));
   });
 
   $("btn-toggle-global-pause").addEventListener("click", async () => {
@@ -801,6 +873,13 @@
     if (!btn || actionInFlight) return;
     const id = btn.dataset.id;
     const act = btn.dataset.act;
+    if (act === "expand") {
+      if (state.expanded.has(id)) state.expanded.delete(id);
+      else state.expanded.add(id);
+      renderSchedules(true);
+      syncPanelHeight();
+      return;
+    }
     actionInFlight = true;
     btn.disabled = true;
     try {
@@ -815,12 +894,12 @@
         await invoke("toggle_pause_schedule", { id, paused: false });
       } else if (act === "trigger" || act === "dry") {
         const res = await invoke("trigger_schedule_now", { id, dryRun: act === "dry" });
-        const prefix = act === "dry" ? "" : (res.success ? "已执行并清理原计划 · " : "");
+        const prefix = act === "dry" ? "演练 · " : "";
         showToast(`${res.success ? "✓" : "✕"} ${prefix}${res.detail}`, 4800);
       }
       await refreshDashboard(false);
     } catch (err) {
-      showToast(`操作失败: ${err}`);
+      showToast(`操作失败 ${err}`);
     } finally {
       actionInFlight = false;
       btn.disabled = false;
@@ -851,13 +930,11 @@
     if (!state.open) {
       updatePillView();
     } else {
-      if (state.activeBtab === "schedules") renderSchedules();
-      if (tickCounter % 5 === 0) refreshDashboard(false);
+      if (state.activeBtab === "schedules") tickTasks();
+      updateEta();
     }
+    if (tickCounter % (state.open ? 5 : 15) === 0) refreshDashboard(false);
   }, 1000);
 
-  // Initial load
-  setDefaultAtInput(30);
-  updateCountdownEta();
   refreshDashboard(true);
 })();

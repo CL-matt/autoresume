@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 mod codex;
 pub use codex::{read_codex_quota, resolve_codex_cli};
@@ -92,6 +94,41 @@ struct RawQuotaBucket {
     reset_time: Option<String>,
 }
 
+// Bound both the process lifetime and its output. An unavailable AGY CLI must
+// not keep the shared scheduler from running Codex tasks indefinitely.
+fn agy_usage(cmd: &mut Command) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法启动 agy usage")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = String::new();
+        let result = stdout.take(1024 * 1024).read_to_string(&mut data);
+        let _ = tx.send(result.map(|_| data));
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                anyhow::bail!("agy usage 返回 {status}，请检查登录状态");
+            }
+            return rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("读取 AGY 额度超时")?
+                .context("无法读取 AGY 额度");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("AGY 额度查询超时，请检查网络和登录状态");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Query Antigravity quota status via `agy usage --json`.
 pub fn read_agy_quota() -> AgyQuotaSnapshot {
     let checked_at = Utc::now();
@@ -111,36 +148,7 @@ pub fn read_agy_quota() -> AgyQuotaSnapshot {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(e) => {
-            return AgyQuotaSnapshot {
-                available: false,
-                cli_path: Some(cli_str),
-                error: Some(format!("执行 agy usage --json 失败: {e}")),
-                checked_at,
-                groups: Vec::new(),
-            };
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return AgyQuotaSnapshot {
-            available: false,
-            cli_path: Some(cli_str),
-            error: Some(if stderr.is_empty() {
-                format!("agy usage 返回状态码 {}", output.status)
-            } else {
-                stderr
-            }),
-            checked_at,
-            groups: Vec::new(),
-        };
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_agy_usage_json(&stdout) {
+    match agy_usage(&mut cmd).and_then(|stdout| parse_agy_usage_json(&stdout)) {
         Ok(groups) => AgyQuotaSnapshot {
             available: true,
             cli_path: Some(cli_str),
@@ -151,7 +159,7 @@ pub fn read_agy_quota() -> AgyQuotaSnapshot {
         Err(e) => AgyQuotaSnapshot {
             available: false,
             cli_path: Some(cli_str),
-            error: Some(format!("解析 agy usage JSON 失败: {e:#}")),
+            error: Some(format!("查询 AGY 额度失败 {e:#}")),
             checked_at,
             groups: Vec::new(),
         },

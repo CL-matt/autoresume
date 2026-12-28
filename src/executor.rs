@@ -2,8 +2,12 @@ use crate::model::{CalibratedPoint, ResumeAction, RunLog, Schedule, TargetApp, W
 use crate::platform;
 use crate::store::Store;
 use chrono::Utc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+// Manual and scheduled actions in this process share one keyboard, mouse and clipboard.
+static DESKTOP_INPUT: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub struct ExecutionOutcome {
@@ -15,6 +19,7 @@ pub struct ExecutionOutcome {
 
 /// Execute a due schedule against its bound Antigravity / Codex / VS Code window.
 pub fn execute_schedule(schedule: &Schedule, store: &Store, dry_run: bool) -> ExecutionOutcome {
+    let _input = (!dry_run).then(|| DESKTOP_INPUT.lock().unwrap_or_else(|e| e.into_inner()));
     let started_at = Utc::now();
     let outcome = execute_inner(schedule, store, dry_run);
     let finished_at = Utc::now();

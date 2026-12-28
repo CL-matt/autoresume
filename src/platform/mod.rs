@@ -107,8 +107,8 @@ pub fn window_info_by_hwnd(hwnd: i64) -> Option<WindowInfo> {
 
 /// Resolve the live target window for a schedule:
 /// 1) Exact bound HWND (if still alive and matching the target app family),
-/// 2) Matching window title among live windows of the same app family,
-/// 3) Most prominent live window of the same app family.
+/// 2) If that window was closed, accept only a unique title match in the same app,
+/// 3) Unbound schedules may use a title hint or the most prominent matching window.
 pub fn resolve_target_window(
     hwnd: i64,
     target_app: TargetApp,
@@ -138,6 +138,11 @@ pub fn resolve_target_window(
         return None;
     }
     let hint = title_hint.trim().to_ascii_lowercase();
+    if hwnd != 0 {
+        // A second open project must never silently inherit a closed window's task.
+        let index = unique_title_match(matching_host.iter().map(|w| w.title.as_str()), &hint)?;
+        return matching_host.into_iter().nth(index);
+    }
     if !hint.is_empty() {
         if let Some(exact) = matching_host
             .iter()
@@ -153,6 +158,24 @@ pub fn resolve_target_window(
         }
     }
     matching_host.into_iter().next()
+}
+
+fn unique_title_match<'a>(titles: impl Iterator<Item = &'a str>, hint: &str) -> Option<usize> {
+    if hint.is_empty() {
+        return None;
+    }
+    let mut matches = titles.enumerate().filter(|(_, s)| s.trim().eq_ignore_ascii_case(hint));
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+#[test]
+fn closed_window_never_falls_back_to_another_project() {
+    let titles = ["Codex · other", "Codex · build"];
+    assert_eq!(unique_title_match(titles.into_iter(), "codex · build"), Some(1));
+    assert_eq!(unique_title_match(titles.into_iter(), "Codex"), None);
+    assert_eq!(unique_title_match(titles.into_iter(), ""), None);
+    assert_eq!(unique_title_match(["Codex", "Codex"].into_iter(), "Codex"), None);
 }
 
 pub fn activate_window(hwnd: i64) -> Result<WindowInfo> {

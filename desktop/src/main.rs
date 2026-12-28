@@ -22,7 +22,7 @@ use tauri::{Emitter, Manager, WebviewWindow, WindowEvent};
 const PILL_DEFAULT_W: f64 = 186.0;
 const PILL_H: f64 = 38.0;
 const PILL_PAD: f64 = 6.0;
-const PANEL_W: f64 = 418.0;
+const PANEL_W: f64 = 440.0;
 const PANEL_DEFAULT_H: f64 = 520.0;
 const PANEL_PAD: f64 = 14.0;
 const EDGE_MARGIN: f64 = 14.0;
@@ -152,6 +152,7 @@ impl Default for OverlayState {
 }
 
 struct FreeFloatTrayItem(tauri::menu::CheckMenuItem<tauri::Wry>);
+struct PauseTrayItem(tauri::menu::CheckMenuItem<tauri::Wry>);
 
 fn spot_key(app: TargetApp) -> &'static str {
     match app {
@@ -504,7 +505,7 @@ async fn get_dashboard_state(app: tauri::AppHandle) -> Result<DashboardState, St
             .get_setting("ui_theme")
             .ok()
             .flatten()
-            .unwrap_or_else(|| "dark".into());
+            .unwrap_or_else(|| "light".into());
         Ok(DashboardState {
             active_window,
             windows,
@@ -627,13 +628,15 @@ async fn trigger_schedule_now(
         let store = Store::open().map_err(|e| format!("{e:#}"))?;
         scheduler::trigger_now(&store, &id, dry_run).map_err(|e| format!("{e:#}"))
     })
-    .await
-    .map_err(|e| e.to_string())??;
-    if !dry_run && state.free_float.load(Ordering::Relaxed) {
-        place_free(&window, &state, false);
+    .await;
+    if !dry_run {
+        if state.free_float.load(Ordering::Relaxed) {
+            place_free(&window, &state, false);
+        }
         let _ = app.emit("panel-closed-by-blur", ());
     }
     let _ = app.emit("schedules-updated", ());
+    let res = res.map_err(|e| e.to_string())??;
     Ok(TriggerResultDto {
         success: res.success,
         action_taken: res.action_taken,
@@ -654,6 +657,7 @@ async fn pick_target_point(
     app: tauri::AppHandle,
     window: WebviewWindow,
     target_app: TargetApp,
+    hwnd: i64,
 ) -> Result<PickPointResponse, String> {
     let state = app.state::<OverlayState>();
     state.picking_point.store(true, Ordering::SeqCst);
@@ -661,20 +665,29 @@ async fn pick_target_point(
 
     let picked = tauri::async_runtime::spawn_blocking(move || platform::wait_for_user_click(20))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| e.to_string())
+        .and_then(|result| result.map_err(|e| format!("{e:#}")));
 
     state.picking_point.store(false, Ordering::SeqCst);
 
     let response = match picked {
-        None => PickPointResponse {
+        Err(message) => PickPointResponse {
+            canceled: true,
+            point: None,
+            window_title: None,
+            message: format!("拾取失败 {message}"),
+        },
+        Ok(None) => PickPointResponse {
             canceled: true,
             point: None,
             window_title: None,
             message: "已取消坐标拾取（按 ESC 或超时）".into(),
         },
-        Some(res) => {
-            if let Some(win) = res.window {
+        Ok(Some(res)) => {
+            if let Some(win) = res.window.filter(|win| {
+                win.hwnd == hwnd && (win.target_app == target_app
+                    || (target_app.is_vscode() && win.target_app.is_vscode()))
+            }) {
                 let pt = CalibratedPoint::from_window_click(
                     res.screen_x,
                     res.screen_y,
@@ -708,7 +721,7 @@ async fn pick_target_point(
                     canceled: true,
                     point: None,
                     window_title: None,
-                    message: "点击位置不在 Antigravity / Codex / VS Code 窗口内，请重试".into(),
+                    message: "请在当前选定的目标窗口内拾取坐标".into(),
                 }
             }
         }
@@ -949,6 +962,7 @@ fn set_free_float(app: tauri::AppHandle, enabled: bool) {
 
 #[tauri::command]
 async fn set_app_setting(app: tauri::AppHandle, key: String, value: String) -> Result<(), String> {
+    let pause = (key == "scheduler_paused").then_some(value == "true");
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open().map_err(|e| format!("{e:#}"))?;
         match key.as_str() {
@@ -965,6 +979,9 @@ async fn set_app_setting(app: tauri::AppHandle, key: String, value: String) -> R
     })
     .await
     .map_err(|e| e.to_string())??;
+    if let Some(paused) = pause {
+        let _ = app.state::<PauseTrayItem>().0.set_checked(paused);
+    }
     let _ = app.emit("schedules-updated", ());
     Ok(())
 }
@@ -1134,6 +1151,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let pause_item = CheckMenuItemBuilder::with_id("pause", "暂停所有自动恢复")
         .checked(pause_checked)
         .build(app)?;
+    app.manage(PauseTrayItem(pause_item.clone()));
     let autostart_item = CheckMenuItemBuilder::with_id("autostart", "开机自动启动")
         .checked(platform::login_item_enabled())
         .build(app)?;

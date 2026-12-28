@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,228 +7,170 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <!-- Compact Floating Pill (shown when panel is closed) -->
-    <div id="pill-wrap" class="pill-wrap">
-      <div id="pill" class="pill" title="点击打开定时预约 · 拖动吸附到窗口任意位置">
-        <span id="pill-dot" class="pill-dot"></span>
-        <span id="pill-app" class="pill-badge">AGY</span>
-        <span id="pill-text" class="pill-text">AutoResume</span>
-        <span id="pill-countdown" class="pill-countdown" hidden></span>
-      </div>
+    <div id="pill-wrap">
+      <button id="pill" aria-label="打开 AutoResume" title="点击打开面板，拖动调整位置">
+        <i data-icon="brand"></i><span id="pill-content">AutoResume</span>
+      </button>
     </div>
 
-    <!-- Expanded Quick-Action Card -->
-    <main id="panel" class="panel" hidden>
-      <section class="card" id="card">
-        <!-- Header -->
-        <header class="card-head">
-          <div class="head-left">
-            <span class="brand-dot" id="brand-dot"></span>
-            <select id="window-select" class="win-select" title="选择绑定的目标窗口"></select>
-          </div>
-          <div class="head-actions">
-            <button id="btn-float-mode" class="icon-btn" title="切换窗口依附 / 屏幕自由悬浮">🧲</button>
-            <button id="btn-theme" class="icon-btn" title="切换明暗主题">◐</button>
-            <button id="btn-close" class="icon-btn" title="收起为悬浮胶囊">−</button>
-          </div>
+    <main id="panel" hidden>
+      <section id="card">
+        <header class="row">
+          <i data-icon="brand"></i><strong>AutoResume</strong>
+          <span id="paused" class="tag warn" hidden>调度已暂停</span>
+          <span class="space"></span>
+          <button class="icon" id="btn-float-mode" title="自由悬浮" aria-label="自由悬浮" aria-pressed="false"><i data-icon="pin"></i></button>
+          <button class="icon" id="btn-theme" title="切换主题" aria-label="切换主题"><i data-icon="moon"></i></button>
+          <span class="divider"></span>
+          <button class="icon" id="btn-close" title="收起面板 (Esc)" aria-label="收起面板"><i data-icon="minus"></i></button>
         </header>
+        <nav class="tabs apps" aria-label="选择应用">
+          <button data-app="codex"><i data-icon="codex"></i>Codex<small hidden></small></button>
+          <button data-app="antigravity"><i data-icon="antigravity"></i>Antigravity<small hidden></small></button>
+          <button data-app="vscode"><i data-icon="vscode"></i>VS Code<small hidden></small></button>
+        </nav>
 
-        <!-- VS Code Sidebar Switcher (only shown when a VS Code window is selected) -->
-        <div id="vscode-bar" class="vscode-bar" hidden>
-          <span class="mini-label">VS Code 插件目标</span>
-          <div class="seg-mini">
-            <button id="vs-agy" class="seg-btn active" type="button">Antigravity 侧边栏</button>
-            <button id="vs-codex" class="seg-btn" type="button">Codex 侧边栏</button>
-          </div>
-        </div>
-
-        <!-- Live quota for the selected desktop app or VS Code extension -->
-        <div id="quota-strip" class="quota-strip">
-          <div class="quota-top">
-            <span id="quota-title" class="quota-title">剩余额度</span>
-            <span id="quota-updated" class="mini-label"></span>
-            <button id="btn-refresh-quota" class="link-btn" type="button">↻ 刷新</button>
-          </div>
-          <div id="quota-rows" class="quota-rows" aria-live="polite"></div>
-        </div>
-
-        <!-- Trigger Mode Tabs -->
-        <div class="section">
-          <div class="seg-tabs" id="trigger-tabs">
-            <button type="button" class="tab active" data-trigger="countdown">倒计时</button>
-            <button type="button" class="tab" data-trigger="at">定时闹钟</button>
-            <button type="button" class="tab" data-trigger="cron">Cron</button>
-            <button type="button" class="tab" data-trigger="quota_reset" id="tab-quota">额度重置</button>
-            <button type="button" class="tab" data-trigger="watch_button" id="tab-watch">静默监听</button>
-          </div>
-
-          <!-- Countdown Pane -->
-          <div id="pane-countdown" class="trigger-pane">
-            <div class="chips">
-              <button type="button" class="chip" data-min="5">+5m</button>
-              <button type="button" class="chip" data-min="15">+15m</button>
-              <button type="button" class="chip active" data-min="30">+30m</button>
-              <button type="button" class="chip" data-min="60">+1h</button>
-              <button type="button" class="chip" data-min="180">+3h</button>
-              <button type="button" class="chip" data-min="300">+5h</button>
+        <div class="content">
+          <section class="setup">
+            <div class="row" id="vscode-bar" hidden>
+              <span class="label">侧边栏</span>
+              <div class="segments grow">
+                <button id="vs-codex">Codex</button>
+                <button id="vs-agy">Antigravity</button>
+              </div>
             </div>
-            <div class="inline-row">
-              <label class="field-lbl" for="in-minutes">自定义分钟</label>
-              <input id="in-minutes" type="number" min="0.5" step="1" value="30" class="input compact" />
-              <span id="countdown-eta" class="eta-hint"></span>
+            <div class="window row">
+              <i data-icon="window"></i>
+              <select id="window-select" aria-label="目标窗口" class="grow"></select>
             </div>
-          </div>
 
-          <!-- Exact Alarm Pane -->
-          <div id="pane-at" class="trigger-pane" hidden>
-            <div class="inline-row">
-              <input id="at-datetime" type="datetime-local" class="input grow" />
-              <button type="button" class="chip" id="at-plus-15">+15m</button>
-              <button type="button" class="chip" id="at-plus-60">+1h</button>
-            </div>
-          </div>
+            <section id="quota-strip">
+              <div class="row quota-head">
+                <strong>剩余额度</strong>
+                <select id="quota-group" aria-label="额度组" title="查看并监听此额度组" hidden></select>
+                <span id="cards" class="tag" hidden></span>
+                <span class="space"></span>
+                <span id="quota-updated"></span>
+                <button id="btn-refresh-quota" class="icon" title="刷新额度" aria-label="刷新额度"><i data-icon="refresh"></i></button>
+              </div>
+              <div id="quota-rows" aria-live="polite"></div>
+            </section>
 
-          <!-- Cron Pane -->
-          <div id="pane-cron" class="trigger-pane" hidden>
-            <div class="inline-row">
-              <input id="cron-input" type="text" class="input grow mono" value="0 */5 * * *" placeholder="分 时 日 月 周，例如 0 */5 * * *" />
-            </div>
-            <div class="chips">
-              <button type="button" class="chip cron-preset" data-cron="*/30 * * * *">每30分</button>
-              <button type="button" class="chip cron-preset" data-cron="0 */5 * * *">每5小时</button>
-              <button type="button" class="chip cron-preset" data-cron="30 9 * * *">每天 09:30</button>
-            </div>
-            <div id="cron-preview" class="hint-line"></div>
-          </div>
+            <section class="trigger">
+              <div class="row section-head">
+                <strong>触发方式</strong><span class="space"></span><span id="eta"></span>
+              </div>
+              <div class="segments" id="trigger-tabs" role="group" aria-label="触发方式">
+                <button data-trigger="countdown">倒计时</button>
+                <button data-trigger="at">定时</button>
+                <button data-trigger="cron">Cron</button>
+                <button data-trigger="quota_reset">额度重置</button>
+                <button data-trigger="watch_button">静默监听</button>
+              </div>
+              <div id="pane-countdown" class="pane row">
+                <div class="chips grow">
+                  <button data-min="5">5m</button><button data-min="15">15m</button><button data-min="30">30m</button>
+                  <button data-min="60">1h</button><button data-min="180">3h</button><button data-min="300">5h</button>
+                </div>
+                <label class="unit"><input id="in-minutes" type="number" value="30" min="0.5" step="any" aria-label="倒计时分钟" required />分钟</label>
+              </div>
+              <div id="pane-at" class="pane row" hidden>
+                <input id="at-datetime" type="datetime-local" aria-label="定时时间" class="grow" required />
+                <button class="secondary" id="at-plus-15">+15m</button>
+                <button class="secondary" id="at-plus-60">+1h</button>
+              </div>
+              <div id="pane-cron" class="pane stack" hidden>
+                <div class="row">
+                  <input id="cron-input" class="grow mono" aria-label="Cron 表达式" value="0 */5 * * *" required />
+                  <select id="cron-presets" aria-label="常用表达式">
+                    <option value="">常用规则</option><option value="*/30 * * * *">每 30 分钟</option>
+                    <option value="0 */5 * * *">每 5 小时</option><option value="30 9 * * *">每天 09:30</option>
+                  </select>
+                </div>
+                <div class="hint" id="cron-preview"></div>
+              </div>
+              <div id="pane-quota_reset" class="pane row" hidden>
+                <label for="reset-margin">重置后等待</label>
+                <label class="unit"><input id="reset-margin" type="number" min="0" max="30" value="2" required />分钟</label>
+                <span class="space"></span><span class="hint" id="reset-hint"></span>
+              </div>
+              <div id="pane-watch_button" class="pane stack" hidden>
+                <div class="row">
+                  <span class="label">检测间隔</span>
+                  <div class="chips grow">
+                    <button data-sec="5">5s</button><button data-sec="15">15s</button>
+                    <button data-sec="30">30s</button><button data-sec="60">60s</button>
+                  </div>
+                  <label class="unit"><input id="watch-interval" aria-label="检测间隔秒数" type="number" min="3" max="600" value="15" required />秒</label>
+                </div>
+                <div class="row checks">
+                  <label title="点击后冷却 60 秒再继续监听"><input id="watch-continuous" type="checkbox" />持续监听</label>
+                  <label><input id="watch-idle-guard" type="checkbox" checked />键鼠空闲 3 秒再切窗</label>
+                </div>
+              </div>
+            </section>
 
-          <!-- Quota Reset Pane -->
-          <div id="pane-quota_reset" class="trigger-pane" hidden>
-            <div class="inline-row" id="agy-group-row">
-              <label class="field-lbl" for="quota-group">监听模型组</label>
-              <select id="quota-group" class="input grow">
-                <option value="gemini">Gemini Models (Neon / Carbon / Hydrogen)</option>
-                <option value="third_party">Claude &amp; GPT Models</option>
+            <div class="row">
+              <label class="label" for="action-select">恢复动作</label>
+              <select id="action-select" class="grow">
+                <option value="click_button">点击恢复按钮</option>
+                <option value="send_prompt">发送提示词</option>
+                <option value="click_button_or_prompt">先点击按钮，否则发送提示词</option>
               </select>
+              <button class="text-btn" id="more" aria-controls="advanced" aria-expanded="false">更多设置<i data-icon="down"></i></button>
             </div>
-            <div class="inline-row" id="codex-group-row" hidden>
-              <label class="field-lbl" for="codex-group">监听额度组</label>
-              <select id="codex-group" class="input grow"></select>
+            <div id="cfg-prompt" class="stack" hidden>
+              <textarea rows="2" id="prompt-text" aria-label="提示词" placeholder="输入恢复任务时要发送的提示词">继续</textarea>
             </div>
-            <div class="inline-row">
-              <label class="field-lbl" for="reset-margin">重置后缓冲(分)</label>
-              <input id="reset-margin" type="number" min="0" max="30" value="2" class="input compact" />
-              <span id="quota-gate-eta" class="eta-hint"></span>
+            <div class="stack" id="advanced" hidden>
+              <div class="row"><label for="task-label" class="label">任务名称</label><input id="task-label" class="grow" maxlength="64" placeholder="可选，默认使用窗口标题" /></div>
+              <div id="cfg-button" class="stack">
+                <div class="row"><label for="btn-keywords" class="label">按钮文案</label><input class="grow" id="btn-keywords" placeholder="多个关键词用逗号分隔" /></div>
+                <div class="row" id="wait-row">
+                  <label for="btn-wait" class="label">等待按钮</label>
+                  <label class="unit"><input id="btn-wait" type="number" min="3" max="300" value="45" required />秒</label>
+                  <label><input id="fallback-prompt" type="checkbox" />未出现时发送提示词</label>
+                </div>
+              </div>
+              <div class="row" id="sidebar-row" hidden>
+                <label for="sidebar-side" class="label">侧边栏</label>
+                <select id="sidebar-side" class="grow">
+                  <option value="auto">自动识别</option><option value="left">左侧</option><option value="right">右侧</option>
+                </select>
+              </div>
+              <div class="row">
+                <button class="secondary" id="btn-pick-point"><i data-icon="target"></i>拾取坐标</button>
+                <button class="secondary" id="btn-inspect-uia"><i data-icon="scan"></i>探测 UIA</button>
+                <label id="prefer-calib-wrap" hidden><input id="prefer-calib" type="checkbox" />优先坐标</label>
+                <button id="btn-clear-calib" class="text-btn" hidden>清除</button>
+              </div>
+              <span id="calib-status" class="hint" hidden></span>
+              <div id="uia-drawer" hidden>
+                <div class="row"><strong class="grow" id="uia-title">UIA 探测</strong><button class="icon" id="btn-close-uia" aria-label="关闭探测结果"><i data-icon="x"></i></button></div>
+                <pre id="uia-body"></pre>
+              </div>
             </div>
-          </div>
-
-          <!-- Silent Background Button Watcher Pane -->
-          <div id="pane-watch_button" class="trigger-pane" hidden>
-            <div class="chips">
-              <button type="button" class="chip watch-chip" data-sec="5">5s</button>
-              <button type="button" class="chip watch-chip active" data-sec="15">15s</button>
-              <button type="button" class="chip watch-chip" data-sec="30">30s</button>
-              <button type="button" class="chip watch-chip" data-sec="60">60s</button>
+            <div class="row create">
+              <label><input id="keep-awake" type="checkbox" checked />防止休眠</label>
+              <span class="space"></span>
+              <button id="btn-schedule" class="primary" title="Ctrl + Enter"><i data-icon="plus"></i><span id="submit-label">添加任务</span></button>
             </div>
-            <div class="inline-row">
-              <label class="field-lbl" for="watch-interval">轮询间隔(秒)</label>
-              <input id="watch-interval" type="number" min="3" max="600" value="15" class="input compact" />
-              <label class="check-inline">
-                <input id="watch-continuous" type="checkbox" />
-                <span>持续监听 (冷却 60s)</span>
-              </label>
+          </section>
+
+          <section class="tasks" aria-label="跨应用任务">
+            <div class="tabs">
+              <button data-btab="schedules" aria-pressed="true">全部任务<small id="count">0</small></button>
+              <button data-btab="logs" aria-pressed="false">执行记录</button>
+              <span class="space"></span>
+              <button id="btn-toggle-global-pause" class="text-btn"></button>
             </div>
-            <label class="check-inline">
-              <input id="watch-idle-guard" type="checkbox" checked />
-              <span>仅在键鼠空闲 ≥ 3 秒时切窗点击（不打扰当前操作）</span>
-            </label>
-            <div class="hint-line">后台通过 UI Automation 静默检测按钮出现，不抢焦点；请保持目标窗口未最小化。</div>
-          </div>
-        </div>
-
-        <!-- Action Mode -->
-        <div class="section">
-          <div class="inline-row">
-            <label class="field-lbl" for="action-select">触发动作</label>
-            <select id="action-select" class="input grow">
-              <option value="click_button">模拟人类点击按钮 (Codex Resume task)</option>
-              <option value="send_prompt">定位输入框并发送提示词 (VS Code / 通用)</option>
-              <option value="click_button_or_prompt">优先点重试按钮，否则发送提示词 (AGY)</option>
-            </select>
-          </div>
-
-          <!-- Button Matching Config -->
-          <div id="cfg-button" class="sub-box">
-            <div class="inline-row">
-              <label class="field-lbl" for="btn-keywords">按钮文案</label>
-              <input id="btn-keywords" type="text" class="input grow" value="Resume task, Resume, 继续任务" />
-            </div>
-            <div class="inline-row">
-              <label class="field-lbl" for="btn-wait">等待出现(秒)</label>
-              <input id="btn-wait" type="number" min="3" max="300" value="45" class="input compact" />
-              <label class="check-inline">
-                <input id="fallback-prompt" type="checkbox" />
-                <span>未出现时改发提示词</span>
-              </label>
-            </div>
-          </div>
-
-          <!-- Prompt Config -->
-          <div id="cfg-prompt" class="sub-box">
-            <textarea id="prompt-text" rows="2" class="textarea" placeholder="到点自动发送的提示词，默认：继续">继续</textarea>
-            <div id="sidebar-row" class="inline-row" hidden>
-              <label class="field-lbl" for="sidebar-side">侧边栏位置</label>
-              <select id="sidebar-side" class="input grow">
-                <option value="auto">自动识别（优先匹配插件容器）</option>
-                <option value="left">左侧主侧边栏 (Primary)</option>
-                <option value="right">右侧辅助侧边栏 (Secondary)</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Calibration & UIA Inspection Bar -->
-          <div class="calib-bar">
-            <button id="btn-pick-point" type="button" class="ghost-btn" title="隐藏本面板后，在目标窗口点一下按钮或聊天输入框，绑定相对坐标">🎯 拾取坐标</button>
-            <button id="btn-inspect-uia" type="button" class="ghost-btn" title="检查当前目标窗口可被 UI Automation 识别到的按钮和输入框">🔍 探测 UIA</button>
-            <span id="calib-status" class="calib-pill" hidden>已标定 ✓</span>
-            <label id="prefer-calib-wrap" class="check-inline" hidden>
-              <input id="prefer-calib" type="checkbox" />
-              <span>优先坐标</span>
-            </label>
-            <button id="btn-clear-calib" type="button" class="link-btn danger" hidden>清除</button>
-          </div>
-        </div>
-
-        <!-- Footer CTA -->
-        <div class="card-foot">
-          <label class="check-inline">
-            <input id="keep-awake" type="checkbox" checked />
-            <span>防止休眠</span>
-          </label>
-          <span class="spacer"></span>
-          <button id="btn-schedule" type="button" class="primary-btn">开始计时 · 预约</button>
-        </div>
-
-        <!-- Schedules & Logs Tabs -->
-        <div class="bottom-tabs">
-          <button type="button" class="btab active" data-btab="schedules" id="btab-schedules">计划列表 (0)</button>
-          <button type="button" class="btab" data-btab="logs" id="btab-logs">执行日志</button>
-          <span class="spacer"></span>
-          <button type="button" class="link-btn" id="btn-toggle-global-pause">暂停调度</button>
-        </div>
-
-        <div id="list-schedules" class="scroll-list"></div>
-        <div id="list-logs" class="scroll-list" hidden></div>
-        <div id="uia-drawer" class="uia-drawer" hidden>
-          <div class="uia-head">
-            <span id="uia-title">UIA 探测结果</span>
-            <button type="button" class="link-btn" id="btn-close-uia">关闭</button>
-          </div>
-          <pre id="uia-body" class="uia-body"></pre>
+            <div id="list-schedules"></div>
+            <div id="list-logs" hidden></div>
+          </section>
         </div>
       </section>
-      <div id="toast" class="toast" hidden></div>
+      <div id="toast" role="status" hidden></div>
     </main>
-
     <script src="app.js"></script>
   </body>
 </html>

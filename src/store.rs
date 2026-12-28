@@ -250,15 +250,15 @@ impl Store {
 
     pub fn set_paused(&self, id: &str, paused: bool) -> Result<bool> {
         let now = Utc::now().timestamp();
-        let (from_states, to_state) = if paused {
-            ("('pending', 'waiting_reset')", "paused")
+        let sql = if paused {
+            "UPDATE schedules SET state = 'paused', updated_at = ?1
+             WHERE id = ?2 AND state IN ('pending', 'waiting_reset')"
         } else {
-            ("('paused')", "pending")
+            "UPDATE schedules SET state = CASE
+               WHEN trigger_kind IN ('agy_quota_reset', 'codex_quota_reset') THEN 'waiting_reset'
+               ELSE 'pending' END, updated_at = ?1 WHERE id = ?2 AND state = 'paused'"
         };
-        let sql = format!(
-            "UPDATE schedules SET state = ?1, updated_at = ?2 WHERE id = ?3 AND state IN {from_states}"
-        );
-        let n = self.conn.execute(&sql, params![to_state, now, id])?;
+        let n = self.conn.execute(sql, params![now, id])?;
         Ok(n > 0)
     }
 
@@ -496,6 +496,9 @@ mod tests {
         assert_eq!(old.trigger_kind, TriggerKind::AgyQuotaReset);
         assert_eq!(old.reset_margin_min, 2);
         assert_eq!(old.codex_limit_id, "codex");
+        assert!(store.set_paused("old", true).unwrap());
+        assert!(store.set_paused("old", false).unwrap());
+        assert_eq!(reopened.get_schedule("old").unwrap().unwrap().state, ScheduleState::WaitingReset);
         assert!(store.cancel_schedule("old").unwrap());
         reopened.update_next_fire_at("old", Some(Utc::now()), ScheduleState::WaitingReset, None).unwrap();
         assert_eq!(store.get_schedule("old").unwrap().unwrap().state, ScheduleState::Canceled);

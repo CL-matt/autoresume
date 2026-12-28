@@ -1,8 +1,8 @@
 use crate::cron_expr;
 use crate::executor::{self, ExecutionOutcome};
 use crate::model::{
-    AgyQuotaGroup, CodexQuotaSnapshot, CreateScheduleRequest, ResumeAction, Schedule, ScheduleState,
-    TriggerKind,
+    AgyQuotaGroup, AgyQuotaSnapshot, CodexQuotaSnapshot, CreateScheduleRequest, QuotaGroupStatus,
+    ResumeAction, Schedule, ScheduleState, TriggerKind,
 };
 use crate::platform::{self, KeepAwake};
 use crate::quota;
@@ -245,11 +245,32 @@ fn codex_deferral(
     limit_id: &str,
     margin: i64,
     now: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, &'static str)> {
+) -> Option<(DateTime<Utc>, String)> {
     let group = snapshot.and_then(|s| s.groups.iter().find(|g| g.group == limit_id));
+    quota_deferral(group, "Codex", margin, now)
+}
+
+fn agy_deferral(
+    snapshot: &AgyQuotaSnapshot,
+    selected: AgyQuotaGroup,
+    margin: i64,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, String)> {
+    let group = snapshot.groups.iter().find(|g| {
+        snapshot.available && g.group == selected && !g.buckets.is_empty()
+    });
+    quota_deferral(group, "AGY", margin, now)
+}
+
+fn quota_deferral<G>(
+    group: Option<&QuotaGroupStatus<G>>,
+    provider: &str,
+    margin: i64,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, String)> {
     let retry = now + Duration::seconds(90);
     let Some(group) = group else {
-        return Some((retry, "无法确认 Codex 额度，90 秒后复查"));
+        return Some((retry, format!("无法确认 {provider} 额度，90 秒后复查")));
     };
     if !group.exhausted {
         return None;
@@ -258,8 +279,8 @@ fn codex_deferral(
         .and_then(|t| t.checked_add_signed(Duration::minutes(margin)))
         .filter(|t| *t > now);
     Some(match gate {
-        Some(at) => (at, "Codex 额度仍受限，已顺延至下次重置"),
-        None => (retry, "Codex 额度仍受限，90 秒后复查"),
+        Some(at) => (at, format!("{provider} 额度仍受限，已顺延至下次重置")),
+        None => (retry, format!("{provider} 额度仍受限，90 秒后复查")),
     })
 }
 
@@ -356,6 +377,9 @@ impl Scheduler {
             if fire_at > now {
                 continue;
             }
+            if self.store.scheduler_paused() {
+                break;
+            }
 
             // Silent background button watcher: read-only UIA probe WITHOUT stealing focus!
             if schedule.trigger_kind == TriggerKind::WatchButton {
@@ -363,63 +387,37 @@ impl Scheduler {
                 continue;
             }
 
-            if schedule.trigger_kind == TriggerKind::CodexQuotaReset {
-                let snap = codex_snapshot.get_or_insert_with(|| quota::read_codex_quota().ok());
-                if let Some((next, note)) = codex_deferral(
-                    snap.as_ref(),
-                    &schedule.codex_limit_id,
+            let deferral = match schedule.trigger_kind {
+                TriggerKind::CodexQuotaReset => {
+                    let snap = codex_snapshot.get_or_insert_with(|| quota::read_codex_quota().ok());
+                    codex_deferral(
+                        snap.as_ref(),
+                        &schedule.codex_limit_id,
+                        schedule.reset_margin_min,
+                        Utc::now(),
+                    )
+                }
+                TriggerKind::AgyQuotaReset => agy_deferral(
+                    &quota::read_agy_quota(),
+                    schedule.agy_quota_group,
                     schedule.reset_margin_min,
                     Utc::now(),
-                ) {
-                    if !self.dry_run {
-                        self.store.update_next_fire_at(
-                            &schedule.id,
-                            Some(next),
-                            ScheduleState::WaitingReset,
-                            Some(note),
-                        )?;
-                    }
-                    continue;
+                ),
+                _ => None,
+            };
+            if let Some((next, note)) = deferral {
+                if !self.dry_run {
+                    self.store.update_next_fire_at(
+                        &schedule.id,
+                        Some(next),
+                        ScheduleState::WaitingReset,
+                        Some(&note),
+                    )?;
                 }
-                if self.store.scheduler_paused() {
-                    break;
-                }
-                // Resuming can consume quota and can take up to the button wait timeout.
-                // Re-read before another execution, even within this tick.
-                codex_snapshot = None;
+                continue;
             }
-
-            // Re-verify AGY quota right before firing an AgyQuotaReset schedule.
-            if schedule.trigger_kind == TriggerKind::AgyQuotaReset {
-                let snap = quota::read_agy_quota();
-                if snap.available {
-                    if let Some(group) = snap
-                        .groups
-                        .iter()
-                        .find(|g| g.group == schedule.agy_quota_group)
-                    {
-                        if group.exhausted {
-                            if let Some(next_gate) = quota::compute_reset_gate(
-                                &snap,
-                                schedule.agy_quota_group,
-                                schedule.reset_margin_min,
-                            ) {
-                                if next_gate > now + Duration::seconds(15) {
-                                    if !self.dry_run {
-                                        let _ = self.store.update_next_fire_at(
-                                            &schedule.id,
-                                            Some(next_gate),
-                                            ScheduleState::WaitingReset,
-                                            Some("额度尚未刷新，已顺延至最新重置时间"),
-                                        );
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // An action can consume quota. Re-read before the next execution.
+            codex_snapshot = None;
 
             if self.dry_run {
                 let res = executor::execute_schedule(&schedule, &self.store, true);
@@ -428,7 +426,7 @@ impl Scheduler {
                 continue;
             }
 
-            if !self.store.claim_for_execution(&schedule.id)? {
+            if self.store.scheduler_paused() || !self.store.claim_for_execution(&schedule.id)? {
                 continue;
             }
 
@@ -578,7 +576,7 @@ impl Scheduler {
             return Ok(1);
         }
 
-        if !self.store.claim_for_execution(&schedule.id)? {
+        if self.store.scheduler_paused() || !self.store.claim_for_execution(&schedule.id)? {
             return Ok(0);
         }
 
@@ -649,6 +647,65 @@ mod tests {
         snapshot.groups[0].exhausted = false;
         assert_eq!(codex_deferral(Some(&snapshot), "other", 7, now).unwrap().0, retry);
         assert!(codex_deferral(Some(&snapshot), "codex", 7, now).is_none());
+    }
+
+    #[test]
+    fn agy_waits_for_confirmed_quota_in_the_selected_group() {
+        let now = Utc::now();
+        let retry = now + Duration::seconds(90);
+        let mut snapshot = AgyQuotaSnapshot {
+            available: true,
+            checked_at: now,
+            cli_path: None,
+            error: None,
+            groups: quota::parse_agy_usage_json(r#"{"command":{"data":{"groups":[
+                {"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.5}]},
+                {"name":"Claude","buckets":[]}
+            ]}}}"#).unwrap(),
+        };
+        let check = |snap: &AgyQuotaSnapshot, group| {
+            agy_deferral(snap, group, 3, now).map(|value| value.0)
+        };
+        assert_eq!(check(&snapshot, AgyQuotaGroup::ThirdParty), Some(retry));
+        assert_eq!(check(&snapshot, AgyQuotaGroup::Gemini), None);
+        snapshot.available = false;
+        assert_eq!(check(&snapshot, AgyQuotaGroup::Gemini), Some(retry));
+        snapshot.available = true;
+        snapshot.groups[0].exhausted = true;
+        assert_eq!(check(&snapshot, AgyQuotaGroup::Gemini), Some(retry));
+        snapshot.groups[0].next_reset_time = Some(now + Duration::hours(1));
+        assert_eq!(check(&snapshot, AgyQuotaGroup::Gemini), Some(now + Duration::minutes(63)));
+    }
+
+    #[test]
+    fn two_apps_have_independent_actions_and_lifecycles() {
+        use crate::model::TargetApp;
+        let dir = tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("two.db")).unwrap();
+        let create = |app, hwnd, label: &str| {
+            let req = serde_json::from_value(serde_json::json!({
+                "target_app": app, "window_hwnd": hwnd, "session_label": label,
+                "trigger_kind": "countdown", "in_minutes": 15
+            })).unwrap();
+            create_schedule(&store, req).unwrap()
+        };
+        let codex = create(TargetApp::Codex, 101, "build");
+        let agy = create(TargetApp::Antigravity, 202, "review");
+        assert_ne!(codex.id, agy.id);
+        assert_eq!(store.list_schedules(true).unwrap().len(), 2);
+        assert!(store.set_paused(&codex.id, true).unwrap());
+        let active = store.reopen().unwrap().list_schedules(true).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].window_hwnd, 202);
+        assert_eq!(active[0].session_label, "review");
+        assert_eq!(active[0].action, ResumeAction::ClickButtonOrPrompt);
+        assert!(store.cancel_schedule(&agy.id).unwrap());
+        assert!(store.set_paused(&codex.id, false).unwrap());
+        let active = store.list_schedules(true).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].window_hwnd, 101);
+        assert_eq!(active[0].action, ResumeAction::ClickButton);
+        assert_eq!(active[0].next_fire_at.unwrap().timestamp(), codex.next_fire_at.unwrap().timestamp());
     }
 
     #[test]
