@@ -522,7 +522,9 @@
     if (!force && key === lastTasks) return;
     lastTasks = key;
     const pending = items.filter(isListed).sort((a,b) => taskTime(a) - taskTime(b));
-    const history = items.filter((s) => !isListed(s));
+    // Older versions kept successful one-shots as "completed" schedules.
+    // Their results are already available under 执行记录.
+    const history = items.filter((s) => !isListed(s) && s.state !== "completed");
     $("count").textContent = pending.length;
     const html = pending.map(renderTask).join("") || '<div class="empty">暂无待执行任务</div>';
     const wasOpen = list.querySelector("details")?.open;
