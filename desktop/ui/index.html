@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AutoResume</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <!-- Compact Floating Pill (shown when panel is closed) -->
+    <div id="pill-wrap" class="pill-wrap">
+      <div id="pill" class="pill" title="点击打开定时预约 · 拖动吸附到窗口任意位置">
+        <span id="pill-dot" class="pill-dot"></span>
+        <span id="pill-app" class="pill-badge">AGY</span>
+        <span id="pill-text" class="pill-text">AutoResume</span>
+        <span id="pill-countdown" class="pill-countdown" hidden></span>
+      </div>
+    </div>
+
+    <!-- Expanded Quick-Action Card -->
+    <main id="panel" class="panel" hidden>
+      <section class="card" id="card">
+        <!-- Header -->
+        <header class="card-head">
+          <div class="head-left">
+            <span class="brand-dot" id="brand-dot"></span>
+            <select id="window-select" class="win-select" title="选择绑定的目标窗口"></select>
+          </div>
+          <div class="head-actions">
+            <button id="btn-theme" class="icon-btn" title="切换明暗主题">◐</button>
+            <button id="btn-close" class="icon-btn" title="收起为悬浮胶囊">−</button>
+          </div>
+        </header>
+
+        <!-- VS Code Sidebar Switcher (only shown when a VS Code window is selected) -->
+        <div id="vscode-bar" class="vscode-bar" hidden>
+          <span class="mini-label">VS Code 插件目标</span>
+          <div class="seg-mini">
+            <button id="vs-agy" class="seg-btn active" type="button">Antigravity 侧边栏</button>
+            <button id="vs-codex" class="seg-btn" type="button">Codex 侧边栏</button>
+          </div>
+        </div>
+
+        <!-- Antigravity Live Quota Banner (shown for AGY Desktop & VS Code AGY) -->
+        <div id="quota-strip" class="quota-strip" hidden>
+          <div class="quota-top">
+            <span class="quota-title">AGY 实时额度</span>
+            <button id="btn-refresh-quota" class="link-btn" type="button">↻ 刷新</button>
+          </div>
+          <div id="quota-rows" class="quota-rows">正在读取 agy usage…</div>
+        </div>
+
+        <!-- Trigger Mode Tabs -->
+        <div class="section">
+          <div class="seg-tabs" id="trigger-tabs">
+            <button type="button" class="tab active" data-trigger="countdown">倒计时</button>
+            <button type="button" class="tab" data-trigger="at">定时闹钟</button>
+            <button type="button" class="tab" data-trigger="cron">Cron</button>
+            <button type="button" class="tab" data-trigger="agy_quota_reset" id="tab-quota">额度重置</button>
+            <button type="button" class="tab" data-trigger="watch_button" id="tab-watch">静默监听</button>
+          </div>
+
+          <!-- Countdown Pane -->
+          <div id="pane-countdown" class="trigger-pane">
+            <div class="chips">
+              <button type="button" class="chip" data-min="5">+5m</button>
+              <button type="button" class="chip" data-min="15">+15m</button>
+              <button type="button" class="chip active" data-min="30">+30m</button>
+              <button type="button" class="chip" data-min="60">+1h</button>
+              <button type="button" class="chip" data-min="180">+3h</button>
+              <button type="button" class="chip" data-min="300">+5h</button>
+            </div>
+            <div class="inline-row">
+              <label class="field-lbl" for="in-minutes">自定义分钟</label>
+              <input id="in-minutes" type="number" min="0.5" step="1" value="30" class="input compact" />
+              <span id="countdown-eta" class="eta-hint"></span>
+            </div>
+          </div>
+
+          <!-- Exact Alarm Pane -->
+          <div id="pane-at" class="trigger-pane" hidden>
+            <div class="inline-row">
+              <input id="at-datetime" type="datetime-local" class="input grow" />
+              <button type="button" class="chip" id="at-plus-15">+15m</button>
+              <button type="button" class="chip" id="at-plus-60">+1h</button>
+            </div>
+          </div>
+
+          <!-- Cron Pane -->
+          <div id="pane-cron" class="trigger-pane" hidden>
+            <div class="inline-row">
+              <input id="cron-input" type="text" class="input grow mono" value="0 */5 * * *" placeholder="分 时 日 月 周，例如 0 */5 * * *" />
+            </div>
+            <div class="chips">
+              <button type="button" class="chip cron-preset" data-cron="*/30 * * * *">每30分</button>
+              <button type="button" class="chip cron-preset" data-cron="0 */5 * * *">每5小时</button>
+              <button type="button" class="chip cron-preset" data-cron="30 9 * * *">每天 09:30</button>
+            </div>
+            <div id="cron-preview" class="hint-line"></div>
+          </div>
+
+          <!-- AGY Quota Reset Pane -->
+          <div id="pane-agy_quota_reset" class="trigger-pane" hidden>
+            <div class="inline-row">
+              <label class="field-lbl" for="quota-group">监听模型组</label>
+              <select id="quota-group" class="input grow">
+                <option value="gemini">Gemini Models (Neon / Carbon / Hydrogen)</option>
+                <option value="third_party">Claude &amp; GPT Models</option>
+              </select>
+            </div>
+            <div class="inline-row">
+              <label class="field-lbl" for="reset-margin">重置后缓冲(分)</label>
+              <input id="reset-margin" type="number" min="0" max="30" value="2" class="input compact" />
+              <span id="quota-gate-eta" class="eta-hint"></span>
+            </div>
+          </div>
+
+          <!-- Silent Background Button Watcher Pane -->
+          <div id="pane-watch_button" class="trigger-pane" hidden>
+            <div class="chips">
+              <button type="button" class="chip watch-chip" data-sec="5">5s</button>
+              <button type="button" class="chip watch-chip active" data-sec="15">15s</button>
+              <button type="button" class="chip watch-chip" data-sec="30">30s</button>
+              <button type="button" class="chip watch-chip" data-sec="60">60s</button>
+            </div>
+            <div class="inline-row">
+              <label class="field-lbl" for="watch-interval">轮询间隔(秒)</label>
+              <input id="watch-interval" type="number" min="3" max="600" value="15" class="input compact" />
+              <label class="check-inline">
+                <input id="watch-continuous" type="checkbox" />
+                <span>持续监听 (冷却 60s)</span>
+              </label>
+            </div>
+            <label class="check-inline">
+              <input id="watch-idle-guard" type="checkbox" checked />
+              <span>仅在键鼠空闲 ≥ 3 秒时切窗点击（不打扰当前操作）</span>
+            </label>
+            <div class="hint-line">后台通过 UI Automation 静默检测按钮出现，不抢焦点；请保持目标窗口未最小化。</div>
+          </div>
+        </div>
+
+        <!-- Action Mode -->
+        <div class="section">
+          <div class="inline-row">
+            <label class="field-lbl" for="action-select">触发动作</label>
+            <select id="action-select" class="input grow">
+              <option value="click_button">模拟人类点击按钮 (Codex Resume task)</option>
+              <option value="send_prompt">定位输入框并发送提示词 (VS Code / 通用)</option>
+              <option value="click_button_or_prompt">优先点重试按钮，否则发送提示词 (AGY)</option>
+            </select>
+          </div>
+
+          <!-- Button Matching Config -->
+          <div id="cfg-button" class="sub-box">
+            <div class="inline-row">
+              <label class="field-lbl" for="btn-keywords">按钮文案</label>
+              <input id="btn-keywords" type="text" class="input grow" value="Resume task, Resume, 继续任务" />
+            </div>
+            <div class="inline-row">
+              <label class="field-lbl" for="btn-wait">等待出现(秒)</label>
+              <input id="btn-wait" type="number" min="3" max="300" value="45" class="input compact" />
+              <label class="check-inline">
+                <input id="fallback-prompt" type="checkbox" />
+                <span>未出现时改发提示词</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Prompt Config -->
+          <div id="cfg-prompt" class="sub-box">
+            <textarea id="prompt-text" rows="2" class="textarea" placeholder="到点自动发送的提示词，默认：继续">继续</textarea>
+            <div id="sidebar-row" class="inline-row" hidden>
+              <label class="field-lbl" for="sidebar-side">侧边栏位置</label>
+              <select id="sidebar-side" class="input grow">
+                <option value="auto">自动识别（优先匹配插件容器）</option>
+                <option value="left">左侧主侧边栏 (Primary)</option>
+                <option value="right">右侧辅助侧边栏 (Secondary)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Calibration & UIA Inspection Bar -->
+          <div class="calib-bar">
+            <button id="btn-pick-point" type="button" class="ghost-btn" title="隐藏本面板后，在目标窗口点一下按钮或聊天输入框，绑定相对坐标">🎯 拾取坐标</button>
+            <button id="btn-inspect-uia" type="button" class="ghost-btn" title="检查当前目标窗口可被 UI Automation 识别到的按钮和输入框">🔍 探测 UIA</button>
+            <span id="calib-status" class="calib-pill" hidden>已标定 ✓</span>
+            <label id="prefer-calib-wrap" class="check-inline" hidden>
+              <input id="prefer-calib" type="checkbox" />
+              <span>优先坐标</span>
+            </label>
+            <button id="btn-clear-calib" type="button" class="link-btn danger" hidden>清除</button>
+          </div>
+        </div>
+
+        <!-- Footer CTA -->
+        <div class="card-foot">
+          <label class="check-inline">
+            <input id="keep-awake" type="checkbox" checked />
+            <span>防止休眠</span>
+          </label>
+          <span class="spacer"></span>
+          <button id="btn-schedule" type="button" class="primary-btn">开始计时 · 预约</button>
+        </div>
+
+        <!-- Schedules & Logs Tabs -->
+        <div class="bottom-tabs">
+          <button type="button" class="btab active" data-btab="schedules" id="btab-schedules">计划列表 (0)</button>
+          <button type="button" class="btab" data-btab="logs" id="btab-logs">执行日志</button>
+          <span class="spacer"></span>
+          <button type="button" class="link-btn" id="btn-toggle-global-pause">暂停调度</button>
+        </div>
+
+        <div id="list-schedules" class="scroll-list"></div>
+        <div id="list-logs" class="scroll-list" hidden></div>
+        <div id="uia-drawer" class="uia-drawer" hidden>
+          <div class="uia-head">
+            <span id="uia-title">UIA 探测结果</span>
+            <button type="button" class="link-btn" id="btn-close-uia">关闭</button>
+          </div>
+          <pre id="uia-body" class="uia-body"></pre>
+        </div>
+      </section>
+      <div id="toast" class="toast" hidden></div>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

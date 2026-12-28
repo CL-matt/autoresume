@@ -1,0 +1,582 @@
+use crate::cron_expr;
+use crate::executor::{self, ExecutionOutcome};
+use crate::model::{
+    AgyQuotaGroup, CreateScheduleRequest, ResumeAction, Schedule, ScheduleState, TriggerKind,
+};
+use crate::platform::{self, KeepAwake};
+use crate::quota;
+use crate::store::Store;
+use anyhow::{bail, Result};
+use chrono::{DateTime, Duration, Local, Utc};
+use uuid::Uuid;
+
+pub const DEFAULT_RESET_MARGIN_MIN: i64 = 2;
+pub const DEFAULT_WATCH_INTERVAL_SECS: u32 = 15;
+const WATCH_CONTINUOUS_COOLDOWN_SECS: i64 = 60;
+const WATCH_IDLE_THRESHOLD_SECS: f64 = 3.0;
+const STALE_RUNNING_SECS: i64 = 600;
+const KEEP_AWAKE_GRACE_SECS: i64 = 300;
+
+/// Create and persist a new resume schedule from a UI or CLI request.
+pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Schedule> {
+    let now = Utc::now();
+    let action = req.action.unwrap_or_else(|| {
+        if req.trigger_kind == TriggerKind::WatchButton {
+            ResumeAction::ClickButton
+        } else {
+            req.target_app.default_action()
+        }
+    });
+    let prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| store.default_prompt());
+    let button_keywords = req
+        .button_keywords
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| req.target_app.default_button_keywords());
+    let sidebar_side = req
+        .sidebar_side
+        .unwrap_or_else(|| req.target_app.default_sidebar_side());
+    let agy_quota_group = req.agy_quota_group.unwrap_or(AgyQuotaGroup::Gemini);
+    let margin = req.reset_margin_min.unwrap_or(DEFAULT_RESET_MARGIN_MIN);
+    let watch_interval_secs = req
+        .watch_interval_secs
+        .unwrap_or(DEFAULT_WATCH_INTERVAL_SECS)
+        .clamp(3, 600);
+
+    let (next_fire_at, cron_expr, state, initial_msg) = match req.trigger_kind {
+        TriggerKind::Countdown => {
+            let mins = req.in_minutes.unwrap_or(0.0);
+            if !mins.is_finite() || mins <= 0.0 {
+                bail!("倒计时分钟数必须大于 0");
+            }
+            let secs = (mins * 60.0).round().max(1.0) as i64;
+            (Some(now + Duration::seconds(secs)), None, ScheduleState::Pending, None)
+        }
+        TriggerKind::At => {
+            let Some(ts) = req.fire_at else {
+                bail!("定时触发必须指定目标时间");
+            };
+            if ts <= now - Duration::seconds(30) {
+                bail!("指定的定时时间已经过去");
+            }
+            (Some(ts), None, ScheduleState::Pending, None)
+        }
+        TriggerKind::Cron => {
+            let raw = req.cron_expr.as_deref().unwrap_or("").trim();
+            let next = cron_expr::next_fire_after(raw, now)?;
+            (Some(next), Some(raw.to_string()), ScheduleState::Pending, None)
+        }
+        TriggerKind::AgyQuotaReset => {
+            if !req.target_app.supports_agy_quota() {
+                bail!("仅 Antigravity 及 VS Code · Antigravity 支持读取 AGY 额度重置时间；其他目标请使用倒计时 / 定时闹钟 / Cron / 静默监听");
+            }
+            let snap = quota::read_agy_quota();
+            if let Some(gate) = quota::compute_reset_gate(&snap, agy_quota_group, margin) {
+                let note = format!(
+                    "已读取 AGY 额度重置时间（+{} 分钟缓冲）",
+                    margin
+                );
+                (Some(gate), None, ScheduleState::WaitingReset, Some(note))
+            } else {
+                let note = snap
+                    .error
+                    .unwrap_or_else(|| "当前额度未消耗或无重置时间，将持续轮询等待重置点".into());
+                (None, None, ScheduleState::WaitingReset, Some(note))
+            }
+        }
+        TriggerKind::WatchButton => {
+            let mode_label = if req.watch_continuous { "持续监听" } else { "单次命中" };
+            let note = format!(
+                "后台静默监听中（每 {}s 检测按钮 · {}）",
+                watch_interval_secs, mode_label
+            );
+            (Some(now), None, ScheduleState::Pending, Some(note))
+        }
+    };
+
+    // Inherit saved app-level calibrated point if caller didn't pass an explicit one.
+    let calibrated_point = req
+        .calibrated_point
+        .or_else(|| store.load_target_point(req.target_app).ok().flatten());
+
+    let schedule = Schedule {
+        id: Uuid::new_v4().to_string(),
+        target_app: req.target_app,
+        window_hwnd: req.window_hwnd,
+        window_title: req.window_title,
+        session_label: req.session_label,
+        action,
+        trigger_kind: req.trigger_kind,
+        cron_expr,
+        agy_quota_group,
+        next_fire_at,
+        prompt,
+        button_keywords,
+        button_wait_secs: req.button_wait_secs.unwrap_or(45).clamp(3, 300),
+        sidebar_side,
+        calibrated_point,
+        prefer_calibrated: req.prefer_calibrated,
+        keep_awake: req.keep_awake,
+        fallback_to_prompt: req.fallback_to_prompt,
+        watch_interval_secs,
+        watch_continuous: req.watch_continuous,
+        watch_idle_guard: req.watch_idle_guard,
+        state,
+        run_count: 0,
+        last_run_at: None,
+        last_message: initial_msg,
+        created_at: now,
+        updated_at: now,
+    };
+
+    store.insert_schedule(&schedule)?;
+    Ok(schedule)
+}
+
+/// Trigger an existing schedule immediately (used for "测试触发" / manual run).
+pub fn trigger_now(store: &Store, id_or_prefix: &str, dry_run: bool) -> Result<ExecutionOutcome> {
+    let Some(schedule) = store.get_schedule(id_or_prefix)? else {
+        bail!("未找到 ID 为 '{id_or_prefix}' 的计划");
+    };
+    Ok(executor::execute_schedule(&schedule, store, dry_run))
+}
+
+pub struct Scheduler {
+    store: Store,
+    dry_run: bool,
+    keep_awake: Box<dyn KeepAwake>,
+    last_quota_poll: Option<DateTime<Utc>>,
+}
+
+impl Scheduler {
+    pub fn new(store: Store, dry_run: bool) -> Self {
+        Self {
+            store,
+            dry_run,
+            keep_awake: platform::keep_awake(),
+            last_quota_poll: None,
+        }
+    }
+
+    pub fn tick(&mut self) -> Result<usize> {
+        if !self.dry_run {
+            let _ = self.store.recover_stale_running(STALE_RUNNING_SECS);
+        }
+
+        if self.store.scheduler_paused() {
+            let _ = self.keep_awake.ensure(None);
+            return Ok(0);
+        }
+
+        let active = self.store.list_schedules(true)?;
+        let now = Utc::now();
+
+        // Update keep-awake based on active schedules requesting wake lock.
+        if !self.dry_run {
+            let awake_until = active
+                .iter()
+                .filter(|s| s.keep_awake && s.state.is_active())
+                .filter_map(|s| {
+                    if s.trigger_kind == TriggerKind::WatchButton {
+                        Some(now + Duration::seconds(KEEP_AWAKE_GRACE_SECS))
+                    } else {
+                        s.next_fire_at
+                            .map(|t| t + Duration::seconds(KEEP_AWAKE_GRACE_SECS))
+                    }
+                })
+                .max();
+            let _ = self.keep_awake.ensure(awake_until);
+        }
+
+        // Refresh missing AGY reset timestamps at most once per 90 seconds.
+        let needs_quota_refresh = active.iter().any(|s| {
+            s.trigger_kind == TriggerKind::AgyQuotaReset
+                && s.state == ScheduleState::WaitingReset
+                && s.next_fire_at.is_none()
+        });
+        if needs_quota_refresh
+            && self
+                .last_quota_poll
+                .is_none_or(|t| (now - t).num_seconds() >= 90)
+        {
+            self.last_quota_poll = Some(now);
+            let snap = quota::read_agy_quota();
+            for s in &active {
+                if s.trigger_kind == TriggerKind::AgyQuotaReset
+                    && s.state == ScheduleState::WaitingReset
+                    && s.next_fire_at.is_none()
+                {
+                    if let Some(gate) =
+                        quota::compute_reset_gate(&snap, s.agy_quota_group, DEFAULT_RESET_MARGIN_MIN)
+                    {
+                        if !self.dry_run {
+                            let _ = self.store.update_next_fire_at(
+                                &s.id,
+                                Some(gate),
+                                ScheduleState::WaitingReset,
+                                Some("已同步最新 AGY 额度重置时间"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut handled = 0usize;
+        for schedule in active {
+            if !schedule.state.is_active() {
+                continue;
+            }
+            let Some(fire_at) = schedule.next_fire_at else {
+                continue;
+            };
+            if fire_at > now {
+                continue;
+            }
+
+            // Silent background button watcher: read-only UIA probe WITHOUT stealing focus!
+            if schedule.trigger_kind == TriggerKind::WatchButton {
+                handled += self.poll_watch_button(&schedule, now)?;
+                continue;
+            }
+
+            // Re-verify AGY quota right before firing an AgyQuotaReset schedule.
+            if schedule.trigger_kind == TriggerKind::AgyQuotaReset {
+                let snap = quota::read_agy_quota();
+                if snap.available {
+                    if let Some(group) = snap
+                        .groups
+                        .iter()
+                        .find(|g| g.group == schedule.agy_quota_group)
+                    {
+                        if group.exhausted {
+                            if let Some(next_gate) = quota::compute_reset_gate(
+                                &snap,
+                                schedule.agy_quota_group,
+                                DEFAULT_RESET_MARGIN_MIN,
+                            ) {
+                                if next_gate > now + Duration::seconds(15) {
+                                    if !self.dry_run {
+                                        let _ = self.store.update_next_fire_at(
+                                            &schedule.id,
+                                            Some(next_gate),
+                                            ScheduleState::WaitingReset,
+                                            Some("额度尚未刷新，已顺延至最新重置时间"),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.dry_run {
+                let res = executor::execute_schedule(&schedule, &self.store, true);
+                println!("[dry-run] {}: {}", short_id(&schedule.id), res.detail);
+                handled += 1;
+                continue;
+            }
+
+            if !self.store.claim_for_execution(&schedule.id)? {
+                continue;
+            }
+
+            let res = executor::execute_schedule(&schedule, &self.store, false);
+            handled += 1;
+
+            if schedule.trigger_kind == TriggerKind::Cron {
+                let expr = schedule.cron_expr.as_deref().unwrap_or("");
+                match cron_expr::next_fire_after(expr, Utc::now()) {
+                    Ok(next) => {
+                        let _ = self.store.complete_execution(
+                            &schedule.id,
+                            ScheduleState::Pending,
+                            Some(next),
+                            &res.detail,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self.store.complete_execution(
+                            &schedule.id,
+                            ScheduleState::Failed,
+                            None,
+                            &format!("{}（Cron 下次计算失败: {e:#}）", res.detail),
+                        );
+                    }
+                }
+            } else {
+                let final_state = if res.success {
+                    ScheduleState::Completed
+                } else {
+                    ScheduleState::Failed
+                };
+                let _ = self.store.complete_execution(
+                    &schedule.id,
+                    final_state,
+                    None,
+                    &res.detail,
+                );
+            }
+        }
+
+        Ok(handled)
+    }
+
+    /// Silently poll the bound window via read-only UI Automation without stealing focus.
+    /// Only activates & clicks once a matching button (e.g. Codex "Resume task") actually appears.
+    fn poll_watch_button(&self, schedule: &Schedule, now: DateTime<Utc>) -> Result<usize> {
+        let interval = Duration::seconds(i64::from(schedule.watch_interval_secs.clamp(3, 600)));
+        let Some(win) = platform::resolve_target_window(
+            schedule.window_hwnd,
+            schedule.target_app,
+            &schedule.window_title,
+        ) else {
+            if !self.dry_run {
+                let _ = self.store.update_next_fire_at(
+                    &schedule.id,
+                    Some(now + interval),
+                    ScheduleState::Pending,
+                    Some("静默监听：等待目标窗口打开…"),
+                );
+            }
+            return Ok(0);
+        };
+
+        if platform::is_window_minimized(win.hwnd) {
+            if !self.dry_run {
+                let _ = self.store.update_next_fire_at(
+                    &schedule.id,
+                    Some(now + interval),
+                    ScheduleState::Pending,
+                    Some("静默监听：目标窗口已最小化，请保持未最小化状态以便后台检测"),
+                );
+            }
+            return Ok(0);
+        }
+
+        let keywords = if schedule.button_keywords.is_empty() {
+            schedule.target_app.default_button_keywords()
+        } else {
+            schedule.button_keywords.clone()
+        };
+
+        let hit = match platform::find_button(
+            win.hwnd,
+            &keywords,
+            schedule.target_app,
+            schedule.sidebar_side,
+        ) {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                if !self.dry_run {
+                    let note = format!(
+                        "静默监听中（{} 检测未出现按钮）",
+                        Local::now().format("%H:%M:%S")
+                    );
+                    let _ = self.store.update_next_fire_at(
+                        &schedule.id,
+                        Some(now + interval),
+                        ScheduleState::Pending,
+                        Some(&note),
+                    );
+                }
+                return Ok(0);
+            }
+            Err(e) => {
+                if !self.dry_run {
+                    let note = format!("静默监听 UIA 暂不可用，稍后重试: {e:#}");
+                    let _ = self.store.update_next_fire_at(
+                        &schedule.id,
+                        Some(now + interval),
+                        ScheduleState::Pending,
+                        Some(&note),
+                    );
+                }
+                return Ok(0);
+            }
+        };
+
+        // Button appeared! Respect user's active typing/mouse in other apps unless idle >= 3s.
+        if !self.dry_run
+            && schedule.watch_idle_guard
+            && !platform::is_window_foreground(win.hwnd)
+            && platform::user_idle_secs().is_some_and(|s| s < WATCH_IDLE_THRESHOLD_SECS)
+        {
+            let note = format!(
+                "已发现按钮 '{}'，等待键鼠空闲 3 秒后自动点击…",
+                hit.name
+            );
+            let _ = self.store.update_next_fire_at(
+                &schedule.id,
+                Some(now + Duration::seconds(2)),
+                ScheduleState::Pending,
+                Some(&note),
+            );
+            return Ok(0);
+        }
+
+        if self.dry_run {
+            let (tx, ty) = hit.rect.human_target_point();
+            println!(
+                "[dry-run] 静默监听 {} 命中按钮 '{}' ({},{})",
+                short_id(&schedule.id),
+                hit.name,
+                tx,
+                ty
+            );
+            return Ok(1);
+        }
+
+        if !self.store.claim_for_execution(&schedule.id)? {
+            return Ok(0);
+        }
+
+        let res = executor::execute_schedule(schedule, &self.store, false);
+        if res.success {
+            if schedule.watch_continuous {
+                let next_poll = Utc::now() + Duration::seconds(WATCH_CONTINUOUS_COOLDOWN_SECS);
+                let _ = self.store.complete_execution(
+                    &schedule.id,
+                    ScheduleState::Pending,
+                    Some(next_poll),
+                    &format!("{}（持续监听冷却 60s 后继续）", res.detail),
+                );
+            } else {
+                let _ = self.store.complete_execution(
+                    &schedule.id,
+                    ScheduleState::Completed,
+                    None,
+                    &res.detail,
+                );
+            }
+        } else {
+            // Re-arm on transient failure so watch mode keeps protecting the task.
+            let retry_at = Utc::now() + Duration::seconds(i64::from(schedule.watch_interval_secs.max(15)));
+            let _ = self.store.complete_execution(
+                &schedule.id,
+                ScheduleState::Pending,
+                Some(retry_at),
+                &format!("{}（稍后继续监听）", res.detail),
+            );
+        }
+        Ok(1)
+    }
+}
+
+pub fn short_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn creates_countdown_and_cron_schedules() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("sched.db")).unwrap();
+
+        let s1 = create_schedule(
+            &store,
+            CreateScheduleRequest {
+                target_app: crate::model::TargetApp::Codex,
+                window_hwnd: 0,
+                window_title: "ChatGPT".into(),
+                session_label: "Nightly".into(),
+                action: None,
+                trigger_kind: TriggerKind::Countdown,
+                in_minutes: Some(15.0),
+                fire_at: None,
+                cron_expr: None,
+                agy_quota_group: None,
+                reset_margin_min: None,
+                prompt: None,
+                button_keywords: None,
+                button_wait_secs: Some(30),
+                sidebar_side: None,
+                calibrated_point: None,
+                prefer_calibrated: false,
+                keep_awake: true,
+                fallback_to_prompt: false,
+                watch_interval_secs: None,
+                watch_continuous: false,
+                watch_idle_guard: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(s1.action, crate::model::ResumeAction::ClickButton);
+        assert!(s1.next_fire_at.is_some());
+
+        let s2 = create_schedule(
+            &store,
+            CreateScheduleRequest {
+                target_app: crate::model::TargetApp::VscodeCodex,
+                window_hwnd: 0,
+                window_title: "repo - Visual Studio Code".into(),
+                session_label: String::new(),
+                action: None,
+                trigger_kind: TriggerKind::Cron,
+                in_minutes: None,
+                fire_at: None,
+                cron_expr: Some("0 */5 * * *".into()),
+                agy_quota_group: None,
+                reset_margin_min: None,
+                prompt: Some("继续".into()),
+                button_keywords: None,
+                button_wait_secs: None,
+                sidebar_side: None,
+                calibrated_point: None,
+                prefer_calibrated: false,
+                keep_awake: true,
+                fallback_to_prompt: false,
+                watch_interval_secs: None,
+                watch_continuous: false,
+                watch_idle_guard: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(s2.action, crate::model::ResumeAction::SendPrompt);
+        assert!(s2.next_fire_at.is_some());
+
+        let s3 = create_schedule(
+            &store,
+            CreateScheduleRequest {
+                target_app: crate::model::TargetApp::Codex,
+                window_hwnd: 0,
+                window_title: "ChatGPT".into(),
+                session_label: String::new(),
+                action: None,
+                trigger_kind: TriggerKind::WatchButton,
+                in_minutes: None,
+                fire_at: None,
+                cron_expr: None,
+                agy_quota_group: None,
+                reset_margin_min: None,
+                prompt: None,
+                button_keywords: None,
+                button_wait_secs: None,
+                sidebar_side: None,
+                calibrated_point: None,
+                prefer_calibrated: false,
+                keep_awake: true,
+                fallback_to_prompt: false,
+                watch_interval_secs: Some(10),
+                watch_continuous: true,
+                watch_idle_guard: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(s3.trigger_kind, TriggerKind::WatchButton);
+        assert_eq!(s3.action, crate::model::ResumeAction::ClickButton);
+        assert_eq!(s3.watch_interval_secs, 10);
+        assert!(s3.watch_continuous);
+    }
+}

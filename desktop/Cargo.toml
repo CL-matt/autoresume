@@ -1,0 +1,16 @@
+[package]
+name = "autoresume-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Floating Auto-Resume overlay for Antigravity, Codex, and VS Code"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+autoresume = { path = ".." }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
