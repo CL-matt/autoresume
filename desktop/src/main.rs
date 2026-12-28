@@ -106,6 +106,7 @@ impl Default for PillSpot {
 struct OverlayState {
     panel_open: AtomicBool,
     standalone_open: AtomicBool,
+    free_float: AtomicBool,
     picking_point: AtomicBool,
     dragging: AtomicBool,
     overlay_focused: AtomicBool,
@@ -113,14 +114,30 @@ struct OverlayState {
     pill_w: Mutex<f64>,
     panel_h: Mutex<f64>,
     spots: Mutex<HashMap<String, PillSpot>>,
+    free_pos: Mutex<Option<(f64, f64)>>,
     drag_origin_rect: Mutex<Option<(i32, i32, i32, i32)>>,
 }
 
 impl Default for OverlayState {
     fn default() -> Self {
+        let store = Store::open().ok();
+        let free_float = store
+            .as_ref()
+            .and_then(|s| s.get_setting("free_float").ok().flatten())
+            .is_some_and(|v| v == "true");
+        let free_pos = store
+            .as_ref()
+            .and_then(|s| s.get_setting("free_pill_pos").ok().flatten())
+            .and_then(|raw| {
+                let (xs, ys) = raw.split_once(',')?;
+                let x = xs.trim().parse::<f64>().ok()?;
+                let y = ys.trim().parse::<f64>().ok()?;
+                (x.is_finite() && y.is_finite()).then_some((x, y))
+            });
         Self {
             panel_open: AtomicBool::new(false),
             standalone_open: AtomicBool::new(false),
+            free_float: AtomicBool::new(free_float),
             picking_point: AtomicBool::new(false),
             dragging: AtomicBool::new(false),
             overlay_focused: AtomicBool::new(false),
@@ -128,10 +145,13 @@ impl Default for OverlayState {
             pill_w: Mutex::new(PILL_DEFAULT_W),
             panel_h: Mutex::new(PANEL_DEFAULT_H),
             spots: Mutex::new(HashMap::new()),
+            free_pos: Mutex::new(free_pos),
             drag_origin_rect: Mutex::new(None),
         }
     }
 }
+
+struct FreeFloatTrayItem(tauri::menu::CheckMenuItem<tauri::Wry>);
 
 fn spot_key(app: TargetApp) -> &'static str {
     match app {
@@ -180,10 +200,23 @@ fn reset_all_spots(state: &OverlayState) {
     if let Ok(mut map) = state.spots.lock() {
         map.clear();
     }
+    if let Ok(mut fp) = state.free_pos.lock() {
+        *fp = None;
+    }
     if let Ok(store) = Store::open() {
         for key in ["antigravity", "codex", "vscode"] {
             let _ = store.set_setting(&format!("pill_spot:{key}"), "top-right,0,0");
         }
+        let _ = store.set_setting("free_pill_pos", "");
+    }
+}
+
+fn save_free_pos(state: &OverlayState, x: f64, y: f64) {
+    if let Ok(mut fp) = state.free_pos.lock() {
+        *fp = Some((x, y));
+    }
+    if let Ok(store) = Store::open() {
+        let _ = store.set_setting("free_pill_pos", &format!("{:.0},{:.0}", x, y));
     }
 }
 
@@ -328,6 +361,67 @@ fn place_relative_to_target(
     rect
 }
 
+/// Place the pill or expanded panel freely anywhere on screen (does not attach to or hide with target apps).
+fn place_free(window: &WebviewWindow, state: &OverlayState, open: bool) -> (i32, i32, i32, i32) {
+    let saved = state.free_pos.lock().ok().and_then(|v| *v);
+    let (probe_x, probe_y) = saved.unwrap_or((0.0, 0.0));
+    let (ax, ay, aw, ah, scale) = monitor_work_area(window, probe_x, probe_y);
+    let unit = scale.max(1.0);
+    let pill_w = state.pill_w.lock().map(|v| *v).unwrap_or(PILL_DEFAULT_W) * unit;
+    let pill_h = PILL_H * unit;
+
+    let (raw_px, raw_py) = saved.unwrap_or((ax + aw - pill_w - 28.0 * unit, ay + 48.0 * unit));
+    let px = raw_px.clamp(ax + 6.0 * unit, (ax + aw - pill_w - 6.0 * unit).max(ax + 6.0 * unit));
+    let py = raw_py.clamp(ay + 6.0 * unit, (ay + ah - pill_h - 6.0 * unit).max(ay + 6.0 * unit));
+
+    let (x, y, w, h) = if !open {
+        let pad = PILL_PAD * unit;
+        (px - pad, py - pad, pill_w + 2.0 * pad, pill_h + 2.0 * pad)
+    } else {
+        let pad = PANEL_PAD * unit;
+        let card_w = PANEL_W * unit;
+        let card_h = state
+            .panel_h
+            .lock()
+            .map(|v| *v)
+            .unwrap_or(PANEL_DEFAULT_H)
+            .clamp(280.0, 760.0)
+            * unit;
+        let mut cx_card = if px + pill_w / 2.0 >= ax + aw / 2.0 {
+            px + pill_w - card_w
+        } else {
+            px
+        };
+        let mut cy_card = if py + card_h <= ay + ah - 10.0 * unit {
+            py
+        } else {
+            (ay + ah - card_h - 12.0 * unit).max(ay + 12.0 * unit)
+        };
+        cx_card = cx_card.clamp(ax + 10.0 * unit, (ax + aw - card_w - 10.0 * unit).max(ax + 10.0 * unit));
+        cy_card = cy_card.clamp(ay + 10.0 * unit, (ay + ah - card_h - 10.0 * unit).max(ay + 10.0 * unit));
+        (
+            cx_card - pad,
+            cy_card - pad,
+            card_w + 2.0 * pad,
+            card_h + 2.0 * pad,
+        )
+    };
+
+    let rect = (
+        x.round() as i32,
+        y.round() as i32,
+        w.round() as i32,
+        h.round() as i32,
+    );
+    let hwnd = raw_hwnd(window);
+    if !platform::place_overlay_noactivate(hwnd, rect.0, rect.1, rect.2, rect.3) {
+        let _ = window.set_size(tauri::PhysicalSize::new(rect.2 as u32, rect.3 as u32));
+        let _ = window.set_position(tauri::PhysicalPosition::new(rect.0, rect.1));
+        let _ = window.show();
+    }
+    rect
+}
+
 /// Place the panel in standalone mode (opened from the system tray when no target window is focused).
 fn place_standalone(window: &WebviewWindow, state: &OverlayState) {
     let (ax, ay, aw, ah, scale) = monitor_work_area(window, 0.0, 0.0);
@@ -369,6 +463,7 @@ struct DashboardState {
     calibrated_points: HashMap<String, CalibratedPoint>,
     scheduler_paused: bool,
     autostart: bool,
+    free_float: bool,
     theme: String,
     default_prompt: String,
     standalone: bool,
@@ -385,6 +480,10 @@ async fn get_dashboard_state(app: tauri::AppHandle) -> Result<DashboardState, St
     let standalone = app
         .state::<OverlayState>()
         .standalone_open
+        .load(Ordering::Relaxed);
+    let free_float = app
+        .state::<OverlayState>()
+        .free_float
         .load(Ordering::Relaxed);
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -414,6 +513,7 @@ async fn get_dashboard_state(app: tauri::AppHandle) -> Result<DashboardState, St
             calibrated_points,
             scheduler_paused: store.scheduler_paused(),
             autostart: platform::login_item_enabled(),
+            free_float,
             theme,
             default_prompt: store.default_prompt(),
             standalone,
@@ -521,6 +621,10 @@ async fn trigger_schedule_now(
     })
     .await
     .map_err(|e| e.to_string())??;
+    if !dry_run && state.free_float.load(Ordering::Relaxed) {
+        place_free(&window, &state, false);
+        let _ = app.emit("panel-closed-by-blur", ());
+    }
     let _ = app.emit("schedules-updated", ());
     Ok(TriggerResultDto {
         success: res.success,
@@ -604,11 +708,15 @@ async fn pick_target_point(
 
     // Reopen panel smoothly after picking.
     state.panel_open.store(true, Ordering::SeqCst);
-    let target = state.last_target.lock().ok().and_then(|v| v.clone());
-    if let Some(t) = target {
-        place_relative_to_target(&window, &state, &t, true);
+    if state.free_float.load(Ordering::Relaxed) {
+        place_free(&window, &state, true);
     } else {
-        place_standalone(&window, &state);
+        let target = state.last_target.lock().ok().and_then(|v| v.clone());
+        if let Some(t) = target {
+            place_relative_to_target(&window, &state, &t, true);
+        } else {
+            place_standalone(&window, &state);
+        }
     }
     let _ = window.set_focus();
     let _ = app.emit("schedules-updated", ());
@@ -656,6 +764,13 @@ fn set_panel_open(
     if !open {
         state.standalone_open.store(false, Ordering::SeqCst);
     }
+    if state.free_float.load(Ordering::Relaxed) {
+        place_free(&window, &state, open);
+        if open {
+            let _ = window.set_focus();
+        }
+        return Ok(());
+    }
     let target = platform::active_target_window()
         .or_else(|| state.last_target.lock().ok().and_then(|v| v.clone()));
     if let Some(t) = target {
@@ -684,7 +799,9 @@ fn resize_panel(app: tauri::AppHandle, window: WebviewWindow, height: f64) {
     if !state.panel_open.load(Ordering::Relaxed) {
         return;
     }
-    if state.standalone_open.load(Ordering::Relaxed) {
+    if state.free_float.load(Ordering::Relaxed) {
+        place_free(&window, &state, true);
+    } else if state.standalone_open.load(Ordering::Relaxed) {
         place_standalone(&window, &state);
     } else if let Some(t) = state.last_target.lock().ok().and_then(|v| v.clone()) {
         place_relative_to_target(&window, &state, &t, true);
@@ -705,7 +822,9 @@ fn resize_pill(app: tauri::AppHandle, window: WebviewWindow, width: f64) {
         *pw = clamped;
     }
     if !state.panel_open.load(Ordering::Relaxed) && !state.dragging.load(Ordering::Relaxed) {
-        if let Some(t) = state.last_target.lock().ok().and_then(|v| v.clone()) {
+        if state.free_float.load(Ordering::Relaxed) {
+            place_free(&window, &state, false);
+        } else if let Some(t) = state.last_target.lock().ok().and_then(|v| v.clone()) {
             place_relative_to_target(&window, &state, &t, false);
         }
     }
@@ -715,12 +834,19 @@ fn resize_pill(app: tauri::AppHandle, window: WebviewWindow, width: f64) {
 fn drag_pill_start(app: tauri::AppHandle, window: WebviewWindow) {
     let state = app.state::<OverlayState>();
     state.dragging.store(true, Ordering::SeqCst);
-    if let Some(t) = state.last_target.lock().ok().and_then(|v| v.clone()) {
-        let rect = place_relative_to_target(&window, &state, &t, false);
-        if let Ok(mut origin) = state.drag_origin_rect.lock() {
-            *origin = Some(rect);
-        }
-    }
+    let rect = if state.free_float.load(Ordering::Relaxed) {
+        Some(place_free(&window, &state, false))
+    } else {
+        state
+            .last_target
+            .lock()
+            .ok()
+            .and_then(|v| v.clone())
+            .map(|t| place_relative_to_target(&window, &state, &t, false))
+    };
+    if let Ok(mut origin) = state.drag_origin_rect.lock() {
+        *origin = rect;
+    };
 }
 
 #[tauri::command]
@@ -740,6 +866,19 @@ fn drag_pill_move(app: tauri::AppHandle, window: WebviewWindow, dx_css: f64, dy_
 fn drag_pill_end(app: tauri::AppHandle, window: WebviewWindow, dx_css: f64, dy_css: f64) {
     let state = app.state::<OverlayState>();
     let origin = state.drag_origin_rect.lock().ok().and_then(|mut v| v.take());
+    if state.free_float.load(Ordering::Relaxed) {
+        if let Some((ox, oy, _ow, _oh)) = origin {
+            let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+            let pad = PILL_PAD * scale;
+            let final_px = (ox as f64 + dx_css * scale) + pad;
+            let final_py = (oy as f64 + dy_css * scale) + pad;
+            save_free_pos(&state, final_px, final_py);
+            place_free(&window, &state, false);
+        }
+        state.dragging.store(false, Ordering::SeqCst);
+        return;
+    }
+
     let target = state.last_target.lock().ok().and_then(|v| v.clone());
     if let (Some((ox, oy, ow, oh)), Some(t)) = (origin, target) {
         let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
@@ -771,6 +910,33 @@ fn drag_pill_end(app: tauri::AppHandle, window: WebviewWindow, dx_css: f64, dy_c
         place_relative_to_target(&window, &state, &t, false);
     }
     state.dragging.store(false, Ordering::SeqCst);
+}
+
+fn apply_free_float_mode(app: &tauri::AppHandle, enabled: bool) {
+    let state = app.state::<OverlayState>();
+    state.free_float.store(enabled, Ordering::SeqCst);
+    if let Ok(store) = Store::open() {
+        let _ = store.set_setting("free_float", if enabled { "true" } else { "false" });
+    }
+    if let Some(tray_item) = app.try_state::<FreeFloatTrayItem>() {
+        let _ = tray_item.0.set_checked(enabled);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let open = state.panel_open.load(Ordering::Relaxed);
+        if enabled {
+            place_free(&window, &state, open);
+        } else if let Some(active) = platform::active_target_window() {
+            place_relative_to_target(&window, &state, &active, open);
+        } else if !open {
+            hide_window_now(&window);
+        }
+    }
+    let _ = app.emit("schedules-updated", ());
+}
+
+#[tauri::command]
+fn set_free_float(app: tauri::AppHandle, enabled: bool) {
+    apply_free_float_mode(&app, enabled);
 }
 
 #[tauri::command]
@@ -854,6 +1020,44 @@ fn start_window_follower(app: tauri::AppHandle) {
             let own_fg = state.overlay_focused.load(Ordering::Relaxed)
                 || platform::is_own_window_foreground(own_hwnd);
 
+            // Free-floating mode: always stays visible at its screen position and never hides
+            // when switching to other apps, while still passively tracking active target windows.
+            if state.free_float.load(Ordering::Relaxed) {
+                last_rect = None;
+                if let Some(active) = platform::active_target_window() {
+                    let changed = state
+                        .last_target
+                        .lock()
+                        .ok()
+                        .is_none_or(|lt| lt.as_ref().map(|w| w.hwnd) != Some(active.hwnd));
+                    if let Ok(mut lt) = state.last_target.lock() {
+                        *lt = Some(active.clone());
+                    }
+                    if changed {
+                        let _ = app.emit("target-window-changed", &active);
+                    }
+                }
+                if state.panel_open.load(Ordering::Relaxed) {
+                    if visible && !own_fg {
+                        let since = *away_since.get_or_insert(now);
+                        if since.elapsed() >= Duration::from_millis(320) {
+                            state.panel_open.store(false, Ordering::SeqCst);
+                            place_free(&window, &state, false);
+                            let _ = app.emit("panel-closed-by-blur", ());
+                            away_since = None;
+                        }
+                    } else {
+                        away_since = None;
+                    }
+                } else {
+                    away_since = None;
+                    if !visible {
+                        place_free(&window, &state, false);
+                    }
+                }
+                continue;
+            }
+
             if state.panel_open.load(Ordering::Relaxed) {
                 last_rect = None;
                 if let Some(active) = platform::active_target_window() {
@@ -910,6 +1114,14 @@ fn start_window_follower(app: tauri::AppHandle) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_item = MenuItemBuilder::with_id("open", "打开 AutoResume 面板").build(app)?;
+    let free_checked = app
+        .state::<OverlayState>()
+        .free_float
+        .load(Ordering::Relaxed);
+    let free_item = CheckMenuItemBuilder::with_id("free_float", "屏幕自由悬浮（不依附隐藏）")
+        .checked(free_checked)
+        .build(app)?;
+    app.manage(FreeFloatTrayItem(free_item.clone()));
     let pause_checked = Store::open().ok().is_some_and(|s| s.scheduler_paused());
     let pause_item = CheckMenuItemBuilder::with_id("pause", "暂停所有自动恢复")
         .checked(pause_checked)
@@ -923,6 +1135,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
         .item(&open_item)
         .item(&PredefinedMenuItem::separator(app)?)
+        .item(&free_item)
         .item(&pause_item)
         .item(&autostart_item)
         .item(&reset_pos)
@@ -961,10 +1174,19 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 if let Some(window) = app.get_webview_window("main") {
                     let state = app.state::<OverlayState>();
                     state.panel_open.store(true, Ordering::SeqCst);
-                    state.standalone_open.store(true, Ordering::SeqCst);
-                    place_standalone(&window, &state);
+                    if state.free_float.load(Ordering::Relaxed) {
+                        place_free(&window, &state, true);
+                        let _ = window.set_focus();
+                    } else {
+                        state.standalone_open.store(true, Ordering::SeqCst);
+                        place_standalone(&window, &state);
+                    }
                     let _ = app.emit("open-standalone-panel", ());
                 }
+            }
+            "free_float" => {
+                let next = !app.state::<OverlayState>().free_float.load(Ordering::Relaxed);
+                apply_free_float_mode(app, next);
             }
             "pause" => {
                 if let Ok(store) = Store::open() {
@@ -986,6 +1208,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "reset_pos" => {
                 let state = app.state::<OverlayState>();
                 reset_all_spots(&state);
+                if state.free_float.load(Ordering::Relaxed) {
+                    if let Some(window) = app.get_webview_window("main") {
+                        place_free(&window, &state, state.panel_open.load(Ordering::Relaxed));
+                    }
+                }
             }
             "quit" => {
                 app.exit(0);
@@ -1036,6 +1263,7 @@ fn main() {
             drag_pill_start,
             drag_pill_move,
             drag_pill_end,
+            set_free_float,
             set_app_setting,
         ])
         .run(tauri::generate_context!())

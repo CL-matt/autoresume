@@ -138,12 +138,88 @@ pub fn create_schedule(store: &Store, req: CreateScheduleRequest) -> Result<Sche
     Ok(schedule)
 }
 
-/// Trigger an existing schedule immediately (used for "测试触发" / manual run).
+/// Trigger an existing schedule immediately (used for "立即执行" / "演练").
+///
+/// - When `dry_run == true`: read-only probe, never mutates the schedule.
+/// - When `dry_run == false`: atomically claims the schedule so the background loop cannot
+///   double-fire it, executes once, and then:
+///   * One-shot schedules (`Countdown`, `At`, `AgyQuotaReset`, non-continuous `WatchButton`):
+///     deleted from `schedules` on success (execution record remains in `run_logs`), or marked
+///     `Failed` with `next_fire_at = None` on error so it will never re-fire automatically.
+///   * Recurring schedules (`Cron`, continuous `WatchButton`): advances `next_fire_at` to the
+///     next future slot / cooldown window.
 pub fn trigger_now(store: &Store, id_or_prefix: &str, dry_run: bool) -> Result<ExecutionOutcome> {
     let Some(schedule) = store.get_schedule(id_or_prefix)? else {
         bail!("未找到 ID 为 '{id_or_prefix}' 的计划");
     };
-    Ok(executor::execute_schedule(&schedule, store, dry_run))
+    if dry_run {
+        return Ok(executor::execute_schedule(&schedule, store, true));
+    }
+    if schedule.state == ScheduleState::Running {
+        bail!("该计划正在执行中，请勿重复触发");
+    }
+    if schedule.state.is_active() && !store.claim_for_execution(&schedule.id)? {
+        bail!("该计划已被后台调度器认领执行，请勿重复触发");
+    }
+
+    let res = executor::execute_schedule(&schedule, store, false);
+    settle_manual_trigger(store, &schedule, &res)?;
+    Ok(res)
+}
+
+fn settle_manual_trigger(store: &Store, schedule: &Schedule, res: &ExecutionOutcome) -> Result<()> {
+    let is_recurring_cron = schedule.trigger_kind == TriggerKind::Cron;
+    let is_continuous_watch =
+        schedule.trigger_kind == TriggerKind::WatchButton && schedule.watch_continuous;
+
+    if is_recurring_cron {
+        let expr = schedule.cron_expr.as_deref().unwrap_or("");
+        match cron_expr::next_fire_after(expr, Utc::now()) {
+            Ok(next) => {
+                store.complete_execution(
+                    &schedule.id,
+                    ScheduleState::Pending,
+                    Some(next),
+                    &res.detail,
+                )?;
+            }
+            Err(e) => {
+                store.complete_execution(
+                    &schedule.id,
+                    ScheduleState::Failed,
+                    None,
+                    &format!("{}（Cron 下次计算失败: {e:#}）", res.detail),
+                )?;
+            }
+        }
+    } else if is_continuous_watch {
+        let delay = if res.success {
+            WATCH_CONTINUOUS_COOLDOWN_SECS
+        } else {
+            i64::from(schedule.watch_interval_secs.max(15))
+        };
+        let next_poll = Utc::now() + Duration::seconds(delay);
+        store.complete_execution(
+            &schedule.id,
+            ScheduleState::Pending,
+            Some(next_poll),
+            &res.detail,
+        )?;
+    } else if res.success {
+        // One-shot schedule succeeded via immediate execution: remove it from active/pending
+        // schedules so it can never be executed a second time (audit trail stays in `run_logs`).
+        store.delete_schedule(&schedule.id)?;
+    } else {
+        // Failed one-shot execution: transition to terminal `Failed` with no next fire time
+        // so the scheduler will never silently fire it again later.
+        store.complete_execution(
+            &schedule.id,
+            ScheduleState::Failed,
+            None,
+            &res.detail,
+        )?;
+    }
+    Ok(())
 }
 
 pub struct Scheduler {
@@ -578,5 +654,89 @@ mod tests {
         assert_eq!(s3.action, crate::model::ResumeAction::ClickButton);
         assert_eq!(s3.watch_interval_secs, 10);
         assert!(s3.watch_continuous);
+    }
+
+    #[test]
+    fn manual_trigger_consumes_oneshot_and_advances_cron() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_at(&dir.path().join("trigger.db")).unwrap();
+
+        let oneshot = create_schedule(
+            &store,
+            CreateScheduleRequest {
+                target_app: crate::model::TargetApp::Codex,
+                window_hwnd: 0,
+                window_title: "ChatGPT".into(),
+                session_label: String::new(),
+                action: None,
+                trigger_kind: TriggerKind::Countdown,
+                in_minutes: Some(30.0),
+                fire_at: None,
+                cron_expr: None,
+                agy_quota_group: None,
+                reset_margin_min: None,
+                prompt: None,
+                button_keywords: None,
+                button_wait_secs: None,
+                sidebar_side: None,
+                calibrated_point: None,
+                prefer_calibrated: false,
+                keep_awake: true,
+                fallback_to_prompt: false,
+                watch_interval_secs: None,
+                watch_continuous: false,
+                watch_idle_guard: true,
+            },
+        )
+        .unwrap();
+
+        let ok_res = ExecutionOutcome {
+            success: true,
+            action_taken: "click_button".into(),
+            detail: "ok".into(),
+            window_title: "ChatGPT".into(),
+        };
+        settle_manual_trigger(&store, &oneshot, &ok_res).unwrap();
+        // One-shot schedule must be removed on success so it never double-fires.
+        assert!(store.get_schedule(&oneshot.id).unwrap().is_none());
+
+        let failed_oneshot = create_schedule(
+            &store,
+            CreateScheduleRequest {
+                target_app: crate::model::TargetApp::Codex,
+                window_hwnd: 0,
+                window_title: "ChatGPT".into(),
+                session_label: String::new(),
+                action: None,
+                trigger_kind: TriggerKind::Countdown,
+                in_minutes: Some(30.0),
+                fire_at: None,
+                cron_expr: None,
+                agy_quota_group: None,
+                reset_margin_min: None,
+                prompt: None,
+                button_keywords: None,
+                button_wait_secs: None,
+                sidebar_side: None,
+                calibrated_point: None,
+                prefer_calibrated: false,
+                keep_awake: true,
+                fallback_to_prompt: false,
+                watch_interval_secs: None,
+                watch_continuous: false,
+                watch_idle_guard: true,
+            },
+        )
+        .unwrap();
+        let err_res = ExecutionOutcome {
+            success: false,
+            action_taken: "click_button".into(),
+            detail: "not found".into(),
+            window_title: "ChatGPT".into(),
+        };
+        settle_manual_trigger(&store, &failed_oneshot, &err_res).unwrap();
+        let loaded = store.get_schedule(&failed_oneshot.id).unwrap().unwrap();
+        assert_eq!(loaded.state, ScheduleState::Failed);
+        assert!(loaded.next_fire_at.is_none());
     }
 }

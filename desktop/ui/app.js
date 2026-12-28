@@ -426,11 +426,25 @@
       .replace(/"/g, "&quot;");
   }
 
+  function updateFloatModeButton() {
+    const free = Boolean(state.dashboard?.free_float);
+    const btn = $("btn-float-mode");
+    btn.textContent = free ? "📌" : "🧲";
+    btn.classList.toggle("active", free);
+    btn.title = free
+      ? "当前：屏幕自由悬浮（不依附、不自动隐藏）· 点击切换为依附窗口"
+      : "当前：自动依附目标窗口 · 点击切换为屏幕自由悬浮";
+    $("pill").title = free
+      ? "点击打开面板 · 自由悬浮模式（可拖到屏幕任意位置，不自动隐藏）"
+      : "点击打开面板 · 拖动吸附到当前窗口任意边角";
+  }
+
   async function refreshDashboard(resetDefaults = false) {
     try {
       const prevApp = state.selectedTargetApp;
       state.dashboard = await invoke("get_dashboard_state");
       applyTheme(state.dashboard.theme);
+      updateFloatModeButton();
       renderWindowDropdown();
       renderSchedules();
       renderLogs();
@@ -502,6 +516,13 @@
 
   // ---- Panel Controls ----
   $("btn-close").addEventListener("click", closePanel);
+
+  $("btn-float-mode").addEventListener("click", async () => {
+    const next = !state.dashboard?.free_float;
+    await invoke("set_free_float", { enabled: next });
+    await refreshDashboard(false);
+    showToast(next ? "已切换为屏幕自由悬浮（可任意拖动，切窗口不隐藏）" : "已切换为自动依附目标窗口模式");
+  });
 
   $("btn-theme").addEventListener("click", async () => {
     const next = state.theme === "dark" ? "light" : "dark";
@@ -698,11 +719,14 @@
     showToast(next ? "已暂停所有自动恢复任务" : "已恢复自动调度");
   });
 
+  let actionInFlight = false;
   $("list-schedules").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
-    if (!btn) return;
+    if (!btn || actionInFlight) return;
     const id = btn.dataset.id;
     const act = btn.dataset.act;
+    actionInFlight = true;
+    btn.disabled = true;
     try {
       if (act === "cancel") {
         await invoke("cancel_schedule", { id });
@@ -715,11 +739,15 @@
         await invoke("toggle_pause_schedule", { id, paused: false });
       } else if (act === "trigger" || act === "dry") {
         const res = await invoke("trigger_schedule_now", { id, dryRun: act === "dry" });
-        showToast(`${res.success ? "✓" : "✕"} ${res.detail}`, 4800);
+        const prefix = act === "dry" ? "" : (res.success ? "已执行并清理原计划 · " : "");
+        showToast(`${res.success ? "✓" : "✕"} ${prefix}${res.detail}`, 4800);
       }
       await refreshDashboard(false);
     } catch (err) {
       showToast(`操作失败: ${err}`);
+    } finally {
+      actionInFlight = false;
+      btn.disabled = false;
     }
   });
 
